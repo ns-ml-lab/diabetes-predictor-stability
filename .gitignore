@@ -1,0 +1,21 @@
+# Survey data: download as described in README.md
+data/
+
+# Quarto and R working files
+.quarto/
+*_files/
+*_cache/
+*.tex
+*.log
+*.aux
+.Rproj.user/
+.Rhistory
+.RData
+.Renviron
+
+# Operating system and editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+~$*
+*.tmp

@@ -1,0 +1,2055 @@
+---
+title: "Modeling"
+author: "NS ML Lab"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    number-sections: true
+    code-fold: true
+execute:
+  warning: false
+---
+
+## Setup
+
+This step loads the packages and the training data, and sets one look for
+all figures. The test data are not opened until the final evaluation at the
+end of this document.
+
+```{r}
+#| label: setup
+#| message: false
+
+# Load the packages for data handling, tables and models
+library(grpreg)
+library(ranger)
+library(tidyverse)
+library(flextable)
+library(splines)
+
+# Load the training data only; the test data stay closed until the final evaluation
+train_dir <- "data/processed/train"
+train <- read_rds(file.path(train_dir, "train.rds"))
+
+# Stop if the training data are not the size saved by the data preparation step
+stopifnot(nrow(train) == 1025603, ncol(train) == 19)
+
+# Use one plot theme and the project colors in every figure
+theme_set(theme_minimal(base_size = 12))
+blue <- "#2a78d6"
+orange <- "#eb6834"
+grey <- "#e3e2de"
+```
+
+## Prepare the predictors
+
+This step puts the 17 predictors in the form the models will use. The two
+day counts are grouped into the three bands used by the CDC, because most
+answers sit at 0 or 30 days. Everything else stays as prepared. The table
+shows how each predictor enters the models.
+
+```{r}
+#| label: tbl-model-predictors
+#| tbl-cap: "The 17 predictors, their groups and the form in which they enter the models."
+
+# Group the mental and physical health day counts into the CDC's three bands
+day_bands <- c("0 days", "1 to 13 days", "14 to 30 days")
+model_data <- train |>
+  mutate(across(
+    c(MentHlth, PhysHlth),
+    \(days) cut(days, breaks = c(-Inf, 0, 13, 30), labels = day_bands)
+  ))
+
+# Record the 17 predictors and the group each one belongs to
+predictor_groups <- tribble(
+  ~Predictor,             ~Group,
+  "Sex",                  "Demographic",
+  "Age",                  "Demographic",
+  "Education",            "Socioeconomic",
+  "Income",               "Socioeconomic",
+  "NoDocbcCost",          "Socioeconomic",
+  "Smoker",               "Lifestyle",
+  "PhysActivity",         "Lifestyle",
+  "BMI",                  "Health-related",
+  "HighBP",               "Health-related",
+  "HighChol",             "Health-related",
+  "CholCheck",            "Health-related",
+  "Stroke",               "Health-related",
+  "HeartDiseaseorAttack", "Health-related",
+  "GenHlth",              "Health-related",
+  "MentHlth",             "Health-related",
+  "PhysHlth",             "Health-related",
+  "DiffWalk",             "Health-related"
+)
+
+# Stop if a predictor is absent from the data or has missing values
+stopifnot(
+  nrow(predictor_groups) == 17,
+  all(predictor_groups$Predictor %in% names(model_data)),
+  !anyNA(model_data[predictor_groups$Predictor])
+)
+
+# Describe how each predictor enters the models
+describe_form <- function(column) {
+  if (is.numeric(column)) "Number" else paste(nlevels(column), "categories")
+}
+model_predictors <- predictor_groups |>
+  mutate(`Enters as` = map_chr(Predictor, \(name) describe_form(model_data[[name]])))
+
+# Count predictors of one form, and the coefficients a model estimates, for the text below
+form_count <- function(form) sum(model_predictors$`Enters as` == form)
+model_terms <- sum(map_int(
+  model_predictors$Predictor,
+  \(name) if (is.numeric(model_data[[name]])) 1L else nlevels(model_data[[name]]) - 1L
+))
+
+# Show the predictors, their groups and their form
+model_predictors |>
+  flextable() |>
+  autofit()
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+All `r nrow(model_predictors)` predictors are present with no missing values.
+`r form_count("2 categories")` of them have two categories,
+`r nrow(model_predictors) - form_count("2 categories") - form_count("Number")`
+have more than two, and `r form_count("Number")` (BMI) enters as a number.
+A predictor with several categories needs one coefficient for each category
+beyond the first, so a logistic regression on these predictors estimates
+`r model_terms` coefficients besides the intercept. With about 200,000
+respondents in each year, that is a small number to estimate.
+:::
+
+## Create the cross-validation folds
+
+This step divides each year's training data into 10 folds of equal size.
+The folds are made separately within each year and within each diabetes
+group, so every fold has the same share of diabetes as its year. Every
+model uses these same folds, which makes their results directly comparable.
+The table shows the folds for 2015, the year used to develop the models.
+
+```{r}
+#| label: tbl-outer-folds
+#| tbl-cap: "The 10 cross-validation folds of the 2015 training data."
+
+# Assign each respondent to one of 10 folds, balanced within year and diabetes status
+set.seed(42)
+model_data <- model_data |>
+  group_by(Year, Diabetes_binary) |>
+  mutate(fold = sample(rep_len(1:10, n()))) |>
+  ungroup()
+
+# Summarize the size and diabetes share of each fold in each year
+fold_summary <- model_data |>
+  group_by(Year, fold) |>
+  summarise(
+    respondents = n(),
+    share = mean(Diabetes_binary == "Yes"),
+    .groups = "drop_last"
+  ) |>
+  mutate(year_share = sum(share * respondents) / sum(respondents)) |>
+  ungroup()
+
+# Stop if any fold's diabetes share differs from its year's share by more than 0.1 points
+stopifnot(all(abs(fold_summary$share - fold_summary$year_share) < 0.001))
+
+# Look up the smallest and largest 2015 fold, for the text below
+folds_2015 <- fold_summary |> filter(Year == "2015")
+fold_range <- range(folds_2015$respondents)
+
+# Show the 2015 folds
+folds_2015 |>
+  transmute(
+    Fold = fold,
+    Respondents = scales::comma(respondents),
+    `Diabetes share` = scales::percent(share, accuracy = 0.01)
+  ) |>
+  flextable() |>
+  autofit()
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+The 2015 folds hold between `r scales::comma(fold_range[1])` and
+`r scales::comma(fold_range[2])` respondents each, and every fold has the
+same diabetes share as the year as a whole
+(`r scales::percent(folds_2015$year_share[1], accuracy = 0.01)`). The same
+holds in the other four years: the step stops if any fold's share is more
+than 0.1 percentage points from its year's share. Each model is therefore
+fitted on nine folds and judged on the tenth, ten times over, with every
+respondent used for judging exactly once.
+:::
+
+## How the models are judged
+
+Every model gives each respondent a predicted probability of diabetes.
+This step defines the measures used to judge those probabilities. They are
+defined once here and applied in the same way to every model and year.
+The table lists them.
+
+```{r}
+#| label: tbl-measures
+#| tbl-cap: "The measures used to judge every model."
+
+# Set the specificity at which sensitivity is reported
+target_specificity <- 0.70
+specificity_label <- scales::percent(target_specificity)
+flagged_label <- scales::percent(1 - target_specificity)
+
+# List each measure, what it tells us and its ideal value
+measures <- tribble(
+  ~Measure, ~`What it tells us`, ~Ideal,
+  "AUC",
+  "How well the model ranks people with diabetes above people without",
+  "1",
+  paste("Sensitivity at", specificity_label, "specificity"),
+  paste("Share of diabetes cases caught when", flagged_label,
+        "of people without diabetes are flagged"),
+  "100%",
+  "Calibration intercept",
+  "Whether predicted probabilities are too high or too low overall",
+  "0",
+  "Calibration slope",
+  "Whether predicted probabilities are too extreme or too cautious",
+  "1",
+  "Brier score",
+  "Average squared gap between the probability and the outcome",
+  "0"
+)
+
+# Show the measures
+measures |>
+  flextable() |>
+  set_table_properties(layout = "autofit", width = 1)
+```
+
+The functions below calculate these measures from the predicted
+probabilities and the true answers.
+
+```{r}
+#| label: measure-functions
+
+# Calculate the AUC from the ranks of the predicted probabilities
+auc_of <- function(probability, has_diabetes) {
+  ranks <- rank(probability)
+  n_yes <- as.numeric(sum(has_diabetes))
+  n_no <- as.numeric(sum(!has_diabetes))
+  (sum(ranks[has_diabetes]) - n_yes * (n_yes + 1) / 2) / (n_yes * n_no)
+}
+
+# Find the cutoff that flags the chosen share of respondents without diabetes
+cutoff_for <- function(probability, has_diabetes) {
+  quantile(probability[!has_diabetes], target_specificity, names = FALSE)
+}
+
+# Calculate sensitivity and specificity at a given cutoff
+sensitivity_at <- function(probability, has_diabetes, cutoff) {
+  mean(probability[has_diabetes] > cutoff)
+}
+specificity_at <- function(probability, has_diabetes, cutoff) {
+  mean(probability[!has_diabetes] <= cutoff)
+}
+
+# Calculate the calibration intercept and slope, keeping probabilities of exactly 0 or 1 finite
+calibration_of <- function(probability, has_diabetes) {
+  log_odds <- qlogis(pmin(pmax(probability, 1e-6), 1 - 1e-6))
+  slope_fit <- glm(has_diabetes ~ log_odds, family = binomial())
+  intercept_fit <- glm(has_diabetes ~ offset(log_odds), family = binomial())
+  c(intercept = coef(intercept_fit)[["(Intercept)"]], slope = coef(slope_fit)[["log_odds"]])
+}
+
+# Calculate the Brier score
+brier_of <- function(probability, has_diabetes) {
+  mean((probability - has_diabetes)^2)
+}
+
+# Combine all measures for one set of predictions
+measures_of <- function(probability, has_diabetes, cutoff) {
+  calibration <- calibration_of(probability, has_diabetes)
+  tibble(
+    auc = auc_of(probability, has_diabetes),
+    sensitivity = sensitivity_at(probability, has_diabetes, cutoff),
+    specificity = specificity_at(probability, has_diabetes, cutoff),
+    calibration_intercept = calibration[["intercept"]],
+    calibration_slope = calibration[["slope"]],
+    brier = brier_of(probability, has_diabetes)
+  )
+}
+```
+
+## Baseline models in 2015
+
+The search for the best model uses the 2015 training data only. This step
+writes one function that fits a model on nine folds and scores it on the
+tenth, for each fold in turn. Every model in this document is run through
+this same function.
+
+```{r}
+#| label: cross-validate
+
+# Keep the 2015 training data for developing the models, with diabetes coded 0 and 1
+development <- model_data |>
+  filter(Year == "2015") |>
+  mutate(diabetes = as.integer(Diabetes_binary == "Yes"))
+
+# Write the model formula from the 17 predictors
+model_formula <- reformulate(predictor_groups$Predictor, response = "diabetes")
+
+# Fit a model on nine folds, learn the cutoff there, and score the tenth fold, for every fold
+cross_validate <- function(data, fit_model, predict_model, predict_training = predict_model) {
+  map(1:10, \(held_out) {
+    training <- filter(data, fold != held_out)
+    validation <- filter(data, fold == held_out)
+    model <- fit_model(training)
+    cutoff <- cutoff_for(predict_training(model, training), training$diabetes == 1)
+    measures_of(predict_model(model, validation), validation$diabetes == 1, cutoff) |>
+      mutate(fold = held_out, .before = 1)
+  }) |>
+    list_rbind()
+}
+```
+
+The first two models are the simplest. Linear regression treats the 0/1
+answer as a number, and logistic regression models the probability of
+diabetes directly. Neither has a setting to tune. The table gives their
+average results over the 10 folds.
+
+```{r}
+#| label: tbl-baseline-models
+#| tbl-cap: "Cross-validated results of the two baseline models in 2015: mean (standard error) over 10 folds."
+
+# Define how linear regression and logistic regression are fitted and how they predict
+fit_linear <- \(training) lm(model_formula, data = training)
+predict_linear <- \(model, new_data) unname(predict(model, newdata = new_data))
+fit_logistic <- \(training) glm(model_formula, family = binomial(), data = training)
+predict_logistic <- \(model, new_data) {
+  unname(predict(model, newdata = new_data, type = "response"))
+}
+
+# Run both models through the 2015 folds and record the time each takes
+linear_time <- system.time(
+  linear_folds <- cross_validate(development, fit_linear, predict_linear)
+)[["elapsed"]]
+logistic_time <- system.time(
+  logistic_folds <- cross_validate(development, fit_logistic, predict_logistic)
+)[["elapsed"]]
+
+# Leave calibration and the Brier score blank for linear regression, whose predictions are not probabilities
+linear_folds <- linear_folds |>
+  mutate(across(c(calibration_intercept, calibration_slope, brier), \(value) NA_real_))
+
+# Average each measure over the 10 folds, with its standard error
+baseline_folds <- bind_rows(
+  "Linear regression" = linear_folds,
+  "Logistic regression" = logistic_folds,
+  .id = "model"
+)
+baseline_summary <- baseline_folds |>
+  pivot_longer(-c(model, fold), names_to = "measure") |>
+  group_by(model, measure) |>
+  summarise(mean = mean(value), se = sd(value) / sqrt(n()), .groups = "drop")
+
+# Look up one model's average for one measure, for the text below
+average_of <- function(model_name, measure_name) {
+  baseline_summary |>
+    filter(model == model_name, measure == measure_name) |>
+    pull(mean)
+}
+
+# Show the cross-validated results of the two baseline models
+measure_labels <- c(
+  auc = "AUC",
+  sensitivity = "Sensitivity",
+  specificity = "Specificity reached",
+  calibration_intercept = "Calibration intercept",
+  calibration_slope = "Calibration slope",
+  brier = "Brier score"
+)
+baseline_summary |>
+  mutate(
+    result = if_else(is.na(mean), "", sprintf("%.4f (%.4f)", mean, se)),
+    measure = factor(unname(measure_labels[measure]), levels = measure_labels)
+  ) |>
+  arrange(measure, model) |>
+  select(Model = model, measure, result) |>
+  pivot_wider(names_from = measure, values_from = result) |>
+  flextable() |>
+  set_table_properties(layout = "autofit", width = 1)
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+Logistic regression reaches an AUC of
+`r round(average_of("Logistic regression", "auc"), 3)` and, at the chosen
+cutoff, catches
+`r scales::percent(average_of("Logistic regression", "sensitivity"), accuracy = 0.1)`
+of diabetes cases while reaching a specificity of
+`r scales::percent(average_of("Logistic regression", "specificity"), accuracy = 0.1)`.
+Its probabilities can be trusted as they stand: the calibration intercept is
+`r sprintf("%.3f", average_of("Logistic regression", "calibration_intercept"))`
+and the slope is
+`r sprintf("%.3f", average_of("Logistic regression", "calibration_slope"))`,
+against ideal values of 0 and 1. Linear regression ranks respondents almost
+as well (AUC `r round(average_of("Linear regression", "auc"), 3)`,
+sensitivity
+`r scales::percent(average_of("Linear regression", "sensitivity"), accuracy = 0.1)`),
+but its predictions are not probabilities, so it is not judged on
+calibration. The difference between the two models is small but larger than
+the variation between folds. Logistic regression is the reference that the
+more flexible models have to beat.
+:::
+
+## Logistic regression with a curved BMI effect
+
+Logistic regression so far assumes that each extra BMI unit changes the
+odds of diabetes by the same factor, whether BMI is 22 or 45. This step
+lets the BMI effect bend, using a natural spline. How much it may bend is
+a setting, chosen inside each training part by 10 inner folds so that the
+outer fold stays untouched. The table compares the result with the
+baseline models.
+
+```{r}
+#| label: tbl-spline-model
+#| tbl-cap: "Cross-validated results in 2015 after adding a curved BMI effect: mean (standard error) over 10 folds."
+
+# Define logistic regression with a curved BMI effect of a given flexibility
+flexibilities <- 2:5
+spline_formula <- function(flexibility) {
+  update(model_formula, as.formula(paste0(". ~ . - BMI + ns(BMI, df = ", flexibility, ")")))
+}
+fit_spline <- function(training, flexibility) {
+  glm(spline_formula(flexibility), family = binomial(), data = training)
+}
+
+# Calculate the log loss of predicted probabilities
+log_loss_of <- function(probability, diabetes) {
+  -mean(diabetes * log(probability) + (1 - diabetes) * log(1 - probability))
+}
+
+# Choose the flexibility with the lowest log loss over 10 inner folds of a training part
+choose_flexibility <- function(training, fit_with = fit_spline) {
+  training <- training |>
+    group_by(diabetes) |>
+    mutate(inner_fold = sample(rep_len(1:10, n()))) |>
+    ungroup()
+  inner_loss <- map_dbl(flexibilities, \(flexibility) {
+    mean(map_dbl(1:10, \(held_out) {
+      inner_validation <- filter(training, inner_fold == held_out)
+      model <- fit_with(filter(training, inner_fold != held_out), flexibility)
+      log_loss_of(predict_logistic(model, inner_validation), inner_validation$diabetes)
+    }))
+  })
+  flexibilities[which.min(inner_loss)]
+}
+
+# Load the saved results of the slow models, if they have been saved
+saved_results <- "results/cv_2015_tuned_models.rds"
+saved <- if (file.exists(saved_results)) readRDS(saved_results)
+
+# Run the tuned model through the 2015 folds and record the time, unless saved results exist
+fit_tuned_spline <- function(training) {
+  flexibility <- choose_flexibility(training)
+  chosen_flexibility <<- c(chosen_flexibility, flexibility)
+  fit_spline(training, flexibility)
+}
+if (is.null(saved)) {
+  set.seed(42)
+  chosen_flexibility <- integer()
+  spline_time <- system.time(
+    spline_folds <- cross_validate(development, fit_tuned_spline, predict_logistic)
+  )[["elapsed"]]
+} else {
+  chosen_flexibility <- saved$chosen_flexibility
+  spline_folds <- saved$spline_folds
+  spline_time <- saved$spline_time
+}
+
+# Count how often each flexibility was chosen and how many folds the curve wins, for the text below
+flexibility_counts <- table(chosen_flexibility)
+most_chosen <- as.integer(names(which.max(flexibility_counts)))
+folds_won <- sum(spline_folds$auc > logistic_folds$auc)
+
+# Average each measure over the folds for every model
+summarise_folds <- function(folds) {
+  folds |>
+    pivot_longer(-c(model, fold), names_to = "measure") |>
+    group_by(model, measure) |>
+    summarise(mean = mean(value), se = sd(value) / sqrt(n()), .groups = "drop")
+}
+
+# Lay out the averages as one row per model
+show_measures <- function(summary) {
+  summary |>
+    mutate(
+      result = if_else(is.na(mean), "", sprintf("%.4f (%.4f)", mean, se)),
+      measure = factor(unname(measure_labels[measure]), levels = measure_labels)
+    ) |>
+    arrange(measure, model) |>
+    select(Model = model, measure, result) |>
+    pivot_wider(names_from = measure, values_from = result) |>
+    flextable() |>
+    set_table_properties(layout = "autofit", width = 1)
+}
+
+# Add the model to the comparison and show all models so far
+ladder_folds <- bind_rows(
+  baseline_folds,
+  mutate(spline_folds, model = "Logistic regression, curved BMI")
+) |>
+  mutate(model = fct_inorder(model))
+ladder_summary <- summarise_folds(ladder_folds)
+ladder_average <- function(model_name, measure_name) {
+  ladder_summary |>
+    filter(model == model_name, measure == measure_name) |>
+    pull(mean)
+}
+show_measures(ladder_summary)
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+Letting the BMI effect bend raises the AUC from
+`r round(ladder_average("Logistic regression", "auc"), 3)` to
+`r round(ladder_average("Logistic regression, curved BMI", "auc"), 3)` and
+the sensitivity from
+`r scales::percent(ladder_average("Logistic regression", "sensitivity"), accuracy = 0.1)`
+to
+`r scales::percent(ladder_average("Logistic regression, curved BMI", "sensitivity"), accuracy = 0.1)`.
+The curved model has the higher AUC in `r folds_won` of the 10 folds, and
+calibration stays close to ideal. The inner folds chose a flexibility of
+`r most_chosen` in `r max(flexibility_counts)` of the 10 training parts.
+The gain is small, because only one of the 17 predictors changed form, but
+it is consistent: the relation between BMI and diabetes is not a straight
+line on the log-odds scale.
+:::
+
+The figure shows the shape the model found for BMI, next to the straight
+line that plain logistic regression assumes.
+
+```{r}
+#| label: fig-bmi-curve
+#| fig-cap: "Odds of diabetes across BMI in 2015, relative to a BMI of 25. The curved effect rises steeply at first and then flattens, while the straight-line effect keeps rising at the same rate."
+#| fig-alt: "Line chart of the odds of diabetes relative to a BMI of 25, for BMI from 15 to 60, on a log scale. A solid blue curve rises steeply up to a BMI of about 40, levels off near 50 and dips slightly by 60. A dashed gray straight line rises at a constant rate, crosses the curve at 25 and near 50, and ends well above it at 60."
+
+# Fit both models on all 2015 training data, using the flexibility chosen most often
+straight_model <- fit_logistic(development)
+curved_model <- fit_spline(development, most_chosen)
+
+# Calculate the odds of diabetes across BMI relative to a BMI of 25, for both models
+bmi_profile <- development |>
+  slice(1) |>
+  select(-BMI) |>
+  crossing(BMI = 15:60)
+relative_odds <- function(model) {
+  log_odds <- predict(model, newdata = bmi_profile)
+  unname(exp(log_odds - log_odds[bmi_profile$BMI == 25]))
+}
+bmi_curve <- tibble(
+  BMI = bmi_profile$BMI,
+  `Curved effect` = relative_odds(curved_model),
+  `Straight-line effect` = relative_odds(straight_model)
+) |>
+  pivot_longer(-BMI, names_to = "effect", values_to = "odds")
+
+# Look up the relative odds of one effect at one BMI, for the text below
+odds_at <- function(effect_name, bmi) {
+  bmi_curve |>
+    filter(effect == effect_name, BMI == bmi) |>
+    pull(odds)
+}
+
+# Plot the curved effect against the straight-line effect
+ggplot(bmi_curve, aes(BMI, odds, colour = effect, linetype = effect)) +
+  geom_hline(yintercept = 1, colour = grey) +
+  geom_line(linewidth = 1) +
+  scale_colour_manual(values = c("Curved effect" = blue, "Straight-line effect" = "grey50")) +
+  scale_linetype_manual(values = c("Curved effect" = "solid", "Straight-line effect" = "dashed")) +
+  scale_y_log10() +
+  labs(
+    x = "Body mass index",
+    y = "Odds of diabetes relative to a BMI of 25 (log scale)",
+    colour = NULL,
+    linetype = NULL
+  ) +
+  theme(legend.position = "top")
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+The odds of diabetes do not rise at a constant rate with BMI. Compared with
+a BMI of 25, the odds are `r round(odds_at("Curved effect", 35), 1)` times
+higher at a BMI of 35, and `r round(odds_at("Curved effect", 45), 1)` times
+higher at 45, so the second ten units add less than the first. Above a BMI
+of about 50 the curve is flat. The straight-line model misses this: at a
+BMI of 60 it gives odds `r round(odds_at("Straight-line effect", 60), 1)`
+times those at 25, against `r round(odds_at("Curved effect", 60), 1)` for
+the curved model. The slight fall at the far right rests on very few
+respondents and should not be read as a real decline. These are
+associations in a survey taken at one point in time, and people who have
+been told they have diabetes may since have lost weight.
+:::
+
+## Group lasso
+
+The models so far keep all 17 predictors. Group lasso asks which of them
+are needed. It shrinks the coefficients and can remove a predictor
+completely, treating all categories of a predictor as one group, so that
+age, for example, is kept or dropped as a whole. The strength of the
+penalty is chosen inside each training part by 10 inner folds. The table
+adds the result to the comparison.
+
+```{r}
+#| label: tbl-group-lasso
+#| tbl-cap: "Cross-validated results in 2015 after adding group lasso: mean (standard error) over 10 folds."
+
+# Build the predictor matrix for a training part and the group each column belongs to
+lasso_formula <- spline_formula(3)
+build_design <- function(training) {
+  frame <- model.frame(lasso_formula, training)
+  design <- model.matrix(terms(frame), frame)
+  list(
+    terms = terms(frame),
+    matrix = design[, -1],
+    group = attr(design, "assign")[-1],
+    predictors = str_replace(attr(terms(frame), "term.labels"), "^ns\\(BMI.*", "BMI")
+  )
+}
+
+# Fit the group lasso path and choose the penalty with the lowest deviance over 10 inner folds
+fit_group_lasso <- function(training) {
+  design <- build_design(training)
+  cv_fit <- cv.grpreg(
+    design$matrix, training$diabetes, group = design$group,
+    penalty = "grLasso", family = "binomial", nfolds = 10, seed = 42
+  )
+  model <- list(terms = design$terms, group = design$group, cv_fit = cv_fit)
+  record_selection(model, design$predictors)
+  model
+}
+
+# Predict probabilities for new respondents using the training part's spline and penalty
+predict_group_lasso <- function(model, new_data) {
+  new_matrix <- model.matrix(delete.response(model$terms), new_data)[, -1]
+  as.numeric(predict(model$cv_fit, new_matrix, type = "response"))
+}
+
+# Record which predictors are kept at the chosen penalty and at the one-standard-error penalty
+selection_record <- tibble()
+record_selection <- function(model, predictors) {
+  cv_fit <- model$cv_fit
+  one_se_penalty <- max(cv_fit$lambda[cv_fit$cve <= min(cv_fit$cve) + cv_fit$cvse[cv_fit$min]])
+  kept_at <- function(penalty) {
+    coefficients <- coef(cv_fit, lambda = penalty)[-1]
+    seq_along(predictors) %in% unique(model$group[coefficients != 0])
+  }
+  selection_record <<- bind_rows(
+    selection_record,
+    tibble(
+      predictor = predictors,
+      minimum = kept_at(cv_fit$lambda.min),
+      one_se = kept_at(one_se_penalty)
+    )
+  )
+}
+
+# Run the tuned model through the 2015 folds and record the time, unless saved results exist
+if (is.null(saved)) {
+  lasso_time <- system.time(
+    lasso_folds <- cross_validate(development, fit_group_lasso, predict_group_lasso)
+  )[["elapsed"]]
+} else {
+  selection_record <- saved$selection_record
+  lasso_folds <- saved$lasso_folds
+  lasso_time <- saved$lasso_time
+}
+
+# Add the model to the comparison and show all models so far
+ladder_folds <- bind_rows(
+  filter(ladder_folds, model != "Group lasso"),
+  mutate(lasso_folds, model = "Group lasso")
+) |>
+  mutate(model = fct_inorder(as.character(model)))
+ladder_summary <- summarise_folds(ladder_folds)
+show_measures(ladder_summary)
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+Group lasso performs the same as logistic regression with a curved BMI
+effect: the AUC is `r round(ladder_average("Group lasso", "auc"), 3)`
+against
+`r round(ladder_average("Logistic regression, curved BMI", "auc"), 3)`,
+and the sensitivity is
+`r scales::percent(ladder_average("Group lasso", "sensitivity"), accuracy = 0.1)`
+against
+`r scales::percent(ladder_average("Logistic regression, curved BMI", "sensitivity"), accuracy = 0.1)`.
+Calibration remains close to ideal. Shrinking the coefficients therefore
+adds no accuracy here. With about 180,000 respondents in each training
+part, the coefficients are already estimated precisely, so the penalty has
+little to correct.
+:::
+
+The figure shows how often each predictor was kept across the 10 training
+parts, under the two usual rules for choosing the penalty.
+
+```{r}
+#| label: fig-selection-frequency
+#| fig-cap: "Number of the 10 training parts in which group lasso kept each predictor in 2015, under the minimum rule and the one-standard-error rule."
+#| fig-alt: "Dot chart with the 17 predictors on the vertical axis and the number of training parts, from 0 to 10, on the horizontal axis. Fourteen predictors have a blue circle and an orange triangle at 10. Smoker and PhysHlth have a blue circle at 10 and an orange triangle at 0. NoDocbcCost has a blue circle at 8 and an orange triangle at 0."
+
+# Count in how many of the 10 training parts each predictor was kept, under each rule
+selection_frequency <- selection_record |>
+  group_by(predictor) |>
+  summarise(
+    `Minimum rule` = sum(minimum),
+    `One-standard-error rule` = sum(one_se)
+  ) |>
+  pivot_longer(-predictor, names_to = "rule", values_to = "times_kept")
+
+# Look up how often one predictor was kept under one rule, for the text below
+kept_times <- function(predictor_name, rule_name) {
+  selection_frequency |>
+    filter(predictor == predictor_name, rule == rule_name) |>
+    pull(times_kept)
+}
+
+# List the predictors never kept under the one-standard-error rule, for the text below
+never_kept <- selection_frequency |>
+  filter(rule == "One-standard-error rule", times_kept == 0) |>
+  pull(predictor)
+
+# Plot how often each predictor was kept
+ggplot(
+  selection_frequency,
+  aes(fct_reorder(predictor, times_kept, .fun = sum), times_kept, colour = rule, shape = rule)
+) +
+  geom_point(size = 3, position = position_dodge(width = 0.6)) +
+  scale_colour_manual(values = c("Minimum rule" = blue, "One-standard-error rule" = orange)) +
+  scale_y_continuous(breaks = 0:10, limits = c(0, 10)) +
+  coord_flip() +
+  labs(
+    x = NULL,
+    y = "Training parts in which the predictor was kept (out of 10)",
+    colour = NULL,
+    shape = NULL
+  ) +
+  theme(legend.position = "top")
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+Group lasso keeps `r 17 - length(never_kept)` of the 17 predictors in all
+10 training parts under both rules. Under the stricter
+one-standard-error rule it drops `r knitr::combine_words(never_kept)` in
+every training part, and even under the minimum rule NoDocbcCost is kept
+in only `r kept_times("NoDocbcCost", "Minimum rule")` of 10. The choice is
+the same in every training part, so it does not depend on which
+respondents happen to be in the data. A dropped predictor is not unrelated
+to diabetes. It adds little once the other predictors are in the model:
+physical health days, for example, overlaps with general health. The model
+performs as well without these three, which makes them the first
+candidates to check when the predictors are removed one at a time.
+:::
+
+## Logistic regression with the selected predictors
+
+Group lasso kept the same 14 predictors in every training part under the
+one-standard-error rule. This step checks whether a plain logistic
+regression on those 14 predictors, with the curved BMI effect, performs as
+well as the model with all 17. This model was not planned in advance. It
+was added after the group lasso result, to test the simpler model that the
+result points to.
+
+```{r}
+#| label: tbl-selected-model
+#| tbl-cap: "Cross-validated results in 2015 after adding logistic regression on the selected predictors: mean (standard error) over 10 folds."
+
+# List the predictors that group lasso kept under the one-standard-error rule
+one_se_counts <- selection_record |>
+  group_by(predictor) |>
+  summarise(times_kept = sum(one_se))
+selected_predictors <- one_se_counts |>
+  filter(times_kept == 10) |>
+  pull(predictor)
+
+# Stop if any predictor was kept in some training parts but not in others
+stopifnot(all(one_se_counts$times_kept %in% c(0, 10)))
+
+# Define logistic regression on the selected predictors, with the curved BMI effect
+selected_formula <- reformulate(
+  str_replace(selected_predictors, "^BMI$", "ns(BMI, df = 3)"),
+  response = "diabetes"
+)
+fit_selected <- \(training) glm(selected_formula, family = binomial(), data = training)
+
+# Run the model through the 2015 folds and record the time
+selected_time <- system.time(
+  selected_folds <- cross_validate(development, fit_selected, predict_logistic)
+)[["elapsed"]]
+
+# Count the folds in which the full model has the higher AUC, for the text below
+full_model_wins <- sum(spline_folds$auc > selected_folds$auc)
+
+# Add the model to the comparison and show all models so far
+selected_label <- "Logistic regression, selected predictors"
+ladder_folds <- bind_rows(
+  filter(ladder_folds, model != selected_label),
+  mutate(selected_folds, model = selected_label)
+) |>
+  mutate(model = fct_inorder(as.character(model)))
+ladder_summary <- summarise_folds(ladder_folds)
+show_measures(ladder_summary)
+```
+::: {.callout-note appearance="simple" title="Interpretation"}
+Logistic regression on the `r length(selected_predictors)` selected
+predictors performs the same as the model with all 17: the AUC is
+`r round(ladder_average("Logistic regression, selected predictors", "auc"), 3)`
+against
+`r round(ladder_average("Logistic regression, curved BMI", "auc"), 3)`,
+the sensitivity is
+`r scales::percent(ladder_average("Logistic regression, selected predictors", "sensitivity"), accuracy = 0.1)`,
+and calibration stays close to ideal. The full model has the higher AUC in
+`r full_model_wins` of the 10 folds, but its average advantage is only
+`r sprintf("%.5f", mean(spline_folds$auc - selected_folds$auc))`, far
+smaller than the variation between folds. Smoking history, days of poor
+physical health and being unable to afford a doctor may carry a very small
+signal, but once the other predictors are known they add almost nothing to
+the prediction of diabetes in 2015. The simpler model is therefore
+preferred.
+:::
+
+## Random forest
+
+The models so far add up the effects of the predictors. A random forest
+makes no such assumption. It grows many decision trees and averages them,
+so it can pick up bends and combinations of predictors that the earlier
+models miss. Two settings are tuned inside each training part: how many
+predictors each split may choose from, and how small a group of
+respondents a tree may keep dividing. They are chosen by the forest's
+out-of-bag error, which judges each respondent using only the trees that
+did not see that respondent. The table adds the result to the comparison.
+
+```{r}
+#| label: tbl-random-forest
+#| tbl-cap: "Cross-validated results in 2015 after adding the random forest: mean (standard error) over 10 folds."
+
+# Grow a forest of 500 trees with the given settings
+forest_formula <- reformulate(predictor_groups$Predictor, response = "Diabetes_binary")
+grow_forest <- function(training, mtry, node_size, keep_trees = FALSE) {
+  ranger(
+    forest_formula, data = training,
+    num.trees = 500, mtry = mtry, min.node.size = node_size,
+    probability = TRUE, write.forest = keep_trees, num.threads = 0, seed = 42
+  )
+}
+
+# Calculate the log loss of a forest's out-of-bag predictions
+oob_loss <- function(forest, training) {
+  probability <- pmin(pmax(forest$predictions[, "Yes"], 1e-6), 1 - 1e-6)
+  log_loss_of(probability, training$diabetes)
+}
+
+# Choose the number of predictors per split first, then the smallest node size, by out-of-bag log loss
+choose_settings <- function(training) {
+  loss_for <- \(mtry, node_size) oob_loss(grow_forest(training, mtry, node_size), training)
+  mtry_values <- c(2, 4, 8, 12)
+  best_mtry <- mtry_values[which.min(map_dbl(mtry_values, \(mtry) loss_for(mtry, 100)))]
+  node_sizes <- c(10, 100, 1000)
+  best_node_size <- node_sizes[
+    which.min(map_dbl(node_sizes, \(node_size) loss_for(best_mtry, node_size)))
+  ]
+  c(mtry = best_mtry, node_size = best_node_size)
+}
+
+# Predict probabilities for new respondents, and out-of-bag probabilities for the training part
+predict_forest <- \(model, new_data) {
+  predict(model, data = new_data, num.threads = 0)$predictions[, "Yes"]
+}
+predict_forest_training <- \(model, training) model$predictions[, "Yes"]
+
+# Run the tuned forest through the 2015 folds and record the time, unless saved results exist
+fit_tuned_forest <- function(training) {
+  settings <- choose_settings(training)
+  chosen_settings <<- bind_rows(chosen_settings, as_tibble_row(settings))
+  grow_forest(training, settings[["mtry"]], settings[["node_size"]], keep_trees = TRUE)
+}
+if (is.null(saved)) {
+  chosen_settings <- tibble()
+  forest_time <- system.time(
+    forest_folds <- cross_validate(
+      development, fit_tuned_forest, predict_forest, predict_forest_training
+    )
+  )[["elapsed"]]
+} else {
+  chosen_settings <- saved$chosen_settings
+  forest_folds <- saved$forest_folds
+  forest_time <- saved$forest_time
+}
+
+# Save the results of the slow models when they have just been computed
+if (is.null(saved)) {
+  saveRDS(
+    list(
+      spline_folds = spline_folds,
+      chosen_flexibility = chosen_flexibility,
+      spline_time = spline_time,
+      lasso_folds = lasso_folds,
+      selection_record = selection_record,
+      lasso_time = lasso_time,
+      forest_folds = forest_folds,
+      chosen_settings = chosen_settings,
+      forest_time = forest_time
+    ),
+    saved_results
+  )
+}
+
+# Count how often each setting was chosen and how many folds the forest wins, for the text below
+setting_counts <- count(chosen_settings, mtry, node_size, sort = TRUE)
+forest_wins <- sum(forest_folds$auc > selected_folds$auc)
+
+# Add the model to the comparison and show all models so far
+ladder_folds <- bind_rows(
+  filter(ladder_folds, model != "Random forest"),
+  mutate(forest_folds, model = "Random forest")
+) |>
+  mutate(model = fct_inorder(as.character(model)))
+ladder_summary <- summarise_folds(ladder_folds)
+show_measures(ladder_summary)
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+The tuned random forest reaches an AUC of
+`r round(ladder_average("Random forest", "auc"), 3)`, the same as logistic
+regression on the selected predictors
+(`r round(ladder_average("Logistic regression, selected predictors", "auc"), 3)`),
+and has the higher AUC in `r forest_wins` of the 10 folds. Its sensitivity
+is lower
+(`r scales::percent(ladder_average("Random forest", "sensitivity"), accuracy = 0.1)`
+against
+`r scales::percent(ladder_average("Logistic regression, selected predictors", "sensitivity"), accuracy = 0.1)`)
+and its probabilities are less well calibrated: the calibration slope is
+`r sprintf("%.3f", ladder_average("Random forest", "calibration_slope"))`,
+which means the forest's probabilities are too cautious, where the
+logistic models are close to the ideal of 1. The settings chosen most
+often were `r setting_counts$mtry[1]` predictors per split and a smallest
+node size of `r setting_counts$node_size[1]`, in `r setting_counts$n[1]`
+of the 10 training parts. A model that is free to find bends and
+combinations of predictors therefore does no better than one that adds up
+their effects. Once BMI is allowed to curve, there is little sign that
+combinations of predictors matter for predicting diabetes.
+:::
+
+## The model chosen in 2015
+
+The rule for choosing a model was set before any model was fitted: take
+the model with the highest AUC, then prefer the simplest model whose AUC
+is within one standard error of it. This step applies that rule. The
+figure shows the AUC of every model with its standard error.
+
+```{r}
+#| label: fig-model-comparison
+#| fig-width: 8
+#| fig-height: 5.5
+#| fig-cap: "Cross-validated AUC of every model in 2015, in the order the models were built. Four models are within one standard error of the best (gray band). The chosen model is the one among them that uses the fewest predictors."
+#| fig-alt: "Dot chart of the AUC of six models in the order they were built, each with its value printed and a short line for one standard error. Linear regression is at 0.8180 and logistic regression at 0.8228. Logistic regression with curved BMI, group lasso, logistic regression on the selected predictors and random forest are all near 0.826, inside a gray band labeled within one standard error of the best. Logistic regression on the selected predictors, which uses 14 predictors, is drawn in blue and marked as chosen."
+
+# Order the models from simplest to most flexible
+simplicity_order <- c(
+  "Linear regression",
+  "Logistic regression, selected predictors",
+  "Logistic regression",
+  "Logistic regression, curved BMI",
+  "Group lasso",
+  "Random forest"
+)
+auc_summary <- ladder_summary |>
+  filter(measure == "auc") |>
+  mutate(model = factor(as.character(model), levels = simplicity_order)) |>
+  arrange(model)
+
+# Find the highest AUC and the models within one standard error of it
+best_model <- auc_summary[which.max(auc_summary$mean), ]
+
+# Look up the AUC that a model must reach to be within one standard error, for the text below
+auc_threshold <- best_model$mean - best_model$se
+eligible_models <- auc_summary |>
+  filter(mean >= auc_threshold) |>
+  pull(model) |>
+  as.character()
+
+# Choose the simplest of those models
+chosen_model <- eligible_models[1]
+
+# Stop if the chosen model is not logistic regression on the selected predictors
+stopifnot(chosen_model == "Logistic regression, selected predictors")
+
+# Describe what each model uses, for the labels
+model_notes <- tribble(
+  ~model,                                      ~note,
+  "Linear regression",                         "17 predictors, straight-line BMI",
+  "Logistic regression",                       "17 predictors, straight-line BMI",
+  "Logistic regression, curved BMI",           "17 predictors, curved BMI",
+  "Group lasso",                               "17 predictors offered, with a penalty",
+  "Logistic regression, selected predictors",
+  paste(length(selected_predictors), "predictors, curved BMI"),
+  "Random forest",                             "17 predictors, any shape"
+)
+
+# Plot the AUC of every model with its standard error
+ladder_summary |>
+  filter(measure == "auc") |>
+  mutate(model = as.character(model)) |>
+  left_join(model_notes, by = "model") |>
+  mutate(
+    chosen = model == chosen_model,
+    label = paste0(model, if_else(chosen, " (chosen)", ""), "\n", note),
+    label = fct_rev(fct_inorder(label))
+  ) |>
+  ggplot(aes(mean, label, colour = chosen)) +
+  annotate(
+    "rect",
+    xmin = auc_threshold, xmax = best_model$mean, ymin = -Inf, ymax = Inf,
+    fill = grey, alpha = 0.6
+  ) +
+  geom_linerange(aes(xmin = mean - se, xmax = mean + se), linewidth = 1) +
+  geom_point(size = 3) +
+  geom_text(aes(label = sprintf("%.4f", mean)), vjust = -1.1, size = 3.3) +
+  annotate(
+    "text",
+    x = best_model$mean, y = 6, hjust = 1, size = 3, colour = "grey30",
+    label = "Within one\nstandard error\nof the best"
+  ) +
+  scale_colour_manual(values = c(`TRUE` = blue, `FALSE` = "grey40"), guide = "none") +
+  labs(x = "Cross-validated AUC\n(line shows one standard error)", y = NULL)
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+The highest AUC belongs to the
+`r tolower(as.character(best_model$model))`
+(`r sprintf("%.4f", best_model$mean)`), and any model with an AUC of at
+least `r sprintf("%.4f", auc_threshold)` is within one standard error of
+it. `r length(eligible_models)` models meet that mark. The simplest of
+them is logistic regression on the selected predictors, which is therefore
+the model chosen in 2015. Two steps along the way made a clear difference:
+moving from linear to logistic regression, and letting the BMI effect
+curve. Nothing after that improved the AUC, including the penalty of the
+group lasso and the full flexibility of the random forest. The chosen
+model is also the easiest to interpret, because each predictor has its own
+odds ratio.
+:::
+
+## The chosen model in every survey year
+
+The model chosen in 2015 is now fitted separately in each of the five
+survey years, using the same process: the same 14 predictors, the same 10
+folds design, and a BMI flexibility chosen again inside each training
+part. The later years played no part in choosing the model, so their
+results are an honest check of how well it holds. The table gives the
+results for each year.
+
+```{r}
+#| label: tbl-yearly-performance
+#| tbl-cap: "Cross-validated results of the chosen model in each survey year: mean (standard error) over 10 folds."
+
+# Keep the training data of all five years, with diabetes coded 0 and 1
+yearly_data <- model_data |>
+  mutate(diabetes = as.integer(Diabetes_binary == "Yes"))
+survey_years <- as.character(sort(unique(yearly_data$Year)))
+
+# Define the chosen model with a BMI flexibility tuned inside each training part
+fit_chosen <- function(training, flexibility) {
+  chosen_formula <- reformulate(
+    str_replace(selected_predictors, "^BMI$", paste0("ns(BMI, df = ", flexibility, ")")),
+    response = "diabetes"
+  )
+  glm(chosen_formula, family = binomial(), data = training)
+}
+
+# Run the chosen model through each year's folds and record the flexibility chosen, unless saved results exist
+run_year <- function(year) {
+  flexibility_chosen <- integer()
+  fit_tuned <- function(training) {
+    flexibility <- choose_flexibility(training, fit_chosen)
+    flexibility_chosen <<- c(flexibility_chosen, flexibility)
+    fit_chosen(training, flexibility)
+  }
+  cross_validate(filter(yearly_data, Year == year), fit_tuned, predict_logistic) |>
+    mutate(year = year, flexibility = flexibility_chosen, .before = 1)
+}
+yearly_file <- "results/cv_yearly_chosen_model.rds"
+if (file.exists(yearly_file)) {
+  yearly_folds <- readRDS(yearly_file)
+} else {
+  set.seed(42)
+  yearly_folds <- map(survey_years, run_year) |> list_rbind()
+
+  # Save the yearly results when they have just been computed
+  saveRDS(yearly_folds, yearly_file)
+}
+
+# Average each measure over the 10 folds within each year
+yearly_summary <- yearly_folds |>
+  pivot_longer(-c(year, fold, flexibility), names_to = "measure") |>
+  group_by(year, measure) |>
+  summarise(mean = mean(value), se = sd(value) / sqrt(n()), .groups = "drop")
+
+# Look up one year's average for one measure, and count the flexibility chosen in each year, for the text below
+yearly_average <- function(year_name, measure_name) {
+  yearly_summary |>
+    filter(year == year_name, measure == measure_name) |>
+    pull(mean)
+}
+flexibility_by_year <- count(yearly_folds, year, flexibility)
+
+# Show the cross-validated results by year
+yearly_summary |>
+  rename(model = year) |>
+  show_measures() |>
+  set_header_labels(Model = "Survey year")
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+The chosen model does not perform equally well in every year. Its AUC is
+`r round(yearly_average("2015", "auc"), 3)` in 2015 and
+`r round(yearly_average("2017", "auc"), 3)` in 2017, then falls to
+`r round(yearly_average("2019", "auc"), 3)` in 2019,
+`r round(yearly_average("2021", "auc"), 3)` in 2021 and
+`r round(yearly_average("2023", "auc"), 3)` in 2023. Sensitivity follows
+the same path, from
+`r scales::percent(yearly_average("2017", "sensitivity"), accuracy = 0.1)`
+in 2017 to
+`r scales::percent(yearly_average("2023", "sensitivity"), accuracy = 0.1)`
+in 2023. The fall is many times larger than the variation between folds.
+Calibration stays close to ideal in every year, which is expected because
+the model is fitted again on each year's own data. The same 14 predictors
+therefore separate respondents with and without diabetes less sharply in
+recent years. Part of this may come from the data and not from the
+respondents: the questionnaire changed in 2021, and the later files were
+prepared in a different way.
+:::
+
+
+The figure shows the same results as a pattern over time.
+
+```{r}
+#| label: fig-yearly-performance
+#| fig-width: 8
+#| fig-height: 4
+#| fig-cap: "AUC and sensitivity of the chosen model in each survey year, with one standard error. Both fall after 2017. Each panel has its own scale, which does not start at zero."
+#| fig-alt: "Two line charts side by side with one point per survey year and a short line for one standard error. AUC is 0.826 in 2015 and 0.827 in 2017, then falls to 0.820, 0.817 and 0.811 in 2019, 2021 and 2023. Sensitivity at 70% specificity is 79.8% in 2015 and 80.2% in 2017, then falls to 78.8%, 78.4% and 77.5%. The 2015 point is an open circle, marking the year used to choose the model."
+
+# Arrange the yearly averages of AUC and sensitivity for plotting, with a label for each point
+panel_labels <- c(
+  auc = "AUC",
+  sensitivity = paste("Sensitivity at", specificity_label, "specificity")
+)
+yearly_panels <- yearly_summary |>
+  filter(measure %in% names(panel_labels)) |>
+  mutate(
+    panel = factor(unname(panel_labels[measure]), levels = panel_labels),
+    value_label = if_else(
+      measure == "auc", sprintf("%.3f", mean), scales::percent(mean, accuracy = 0.1)
+    ),
+    role = if_else(year == "2015", "2015: year used to choose the model", "Later years: independent check")
+  )
+
+# Plot each measure across the survey years with its standard error
+ggplot(yearly_panels, aes(year, mean, group = 1)) +
+  geom_line(colour = "grey60") +
+  geom_linerange(aes(ymin = mean - se, ymax = mean + se), colour = blue, linewidth = 1) +
+  geom_point(aes(shape = role), colour = blue, fill = "white", size = 3, stroke = 1.2) +
+  geom_text(
+    aes(label = value_label, vjust = if_else(year == "2015", 2, -1)),
+    hjust = -0.15, size = 3.3, colour = "grey20"
+  ) +
+  scale_shape_manual(values = c(21, 16)) +
+  scale_x_discrete(expand = expansion(add = c(0.5, 1))) +
+  facet_wrap(~panel, scales = "free_y") +
+  labs(x = "Survey year", y = NULL, shape = NULL) +
+  theme(legend.position = "top")
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+The figure shows two periods. In 2015 and 2017 the model performs at the
+same level, and from 2019 onward both measures fall at every survey. The
+2017 result matters for reading the rest: 2017 was not used to choose the
+model, yet the model does as well there as in 2015. The model was
+therefore not tailored to 2015, and the later fall is not a sign of that.
+Something in the relation between these predictors and diabetes, or in the
+way the later data were collected and prepared, differs from 2019 onward.
+The next sections look at which predictors changed.
+:::
+
+## Predictor associations across the survey years
+
+This section asks whether each predictor's association with diabetes is
+the same in every survey year. The model with all 17 predictors and a
+curved BMI effect is fitted to each year's training data, and each
+predictor's odds ratio is read from it. An odds ratio compares the odds of
+diabetes between two groups after taking the other 16 predictors into
+account. A predictor is called stable if its odds ratio is on the same
+side of 1 in all five years and the largest yearly value is no more than
+1.2 times the smallest. Otherwise it is called changed. The limit of 1.2 is a judgment
+about what size of change matters. One further verdict is used: a
+predictor whose odds ratio is within 5% of 1 in every year is described as
+having no association. Without it, a predictor with no association in any
+year would have been called changed, only because its odds ratios fall on
+both sides of 1 by very small amounts.
+
+```{r}
+#| label: yearly-models
+
+# Set the limits for the stability verdicts
+stability_limit <- 1.2
+no_association_margin <- 0.05
+
+# Give the verdict for one predictor from its yearly odds ratios
+verdict_for <- function(odds_ratio) {
+  same_direction <- all(odds_ratio > 1) || all(odds_ratio < 1)
+  if (all(abs(odds_ratio - 1) <= no_association_margin)) {
+    "No association"
+  } else if (same_direction && max(odds_ratio) / min(odds_ratio) <= stability_limit) {
+    "Stable"
+  } else {
+    "Changed"
+  }
+}
+verdict_levels <- c("Stable", "No association", "Changed")
+
+# Use the most common 2015 category of each grouped predictor as its comparison group
+grouped_predictors <- c("Age", "GenHlth", "Education", "Income", "MentHlth", "PhysHlth")
+comparison_groups <- map_chr(
+  set_names(grouped_predictors),
+  \(name) names(which.max(table(development[[name]])))
+)
+association_data <- yearly_data |>
+  mutate(across(
+    all_of(grouped_predictors),
+    \(column) {
+      comparison <- comparison_groups[[cur_column()]]
+      factor(as.character(column), levels = c(comparison, setdiff(levels(column), comparison)))
+    }
+  ))
+
+# Fit the model with all 17 predictors and a curved BMI effect to each year's training data
+yearly_models <- map(
+  set_names(survey_years),
+  \(year) fit_spline(filter(association_data, Year == year), 3)
+)
+
+# Collect every odds ratio with its 95% interval from each year's model
+yearly_odds <- imap(yearly_models, \(model, year) {
+  estimates <- summary(model)$coefficients
+  tibble(
+    year = year,
+    term = rownames(estimates),
+    odds_ratio = exp(estimates[, "Estimate"]),
+    lower = exp(estimates[, "Estimate"] - 1.96 * estimates[, "Std. Error"]),
+    upper = exp(estimates[, "Estimate"] + 1.96 * estimates[, "Std. Error"])
+  )
+}) |>
+  list_rbind() |>
+  filter(term != "(Intercept)")
+```
+
+### Predictors with two categories
+
+The figure shows how each two-category predictor's odds ratio moves across
+the survey years. Each predictor is shown relative to its own five-year
+average, so that small and large odds ratios can be compared on one scale.
+The gray band marks the range the stability rule allows.
+
+```{r}
+#| label: fig-two-level-odds
+#| fig-width: 10
+#| fig-height: 5.5
+#| fig-cap: "Change in the odds ratio for diabetes of each two-category predictor across survey years. Each odds ratio is shown relative to that predictor's own five-year average, so every panel has the same scale. The gray band runs from the predictor's lowest year up to 1.2 times that value: a predictor whose points all lie inside the band has changed by less than the limit. The numbers at the top of each panel are the odds ratios in 2015 and 2023, and the lines through the points are 95% intervals."
+#| fig-alt: "Ten small line charts, one for each two-category predictor, ordered from least to most change. Each shows the predictor's odds ratio in five survey years relative to its own average, with a gray band marking the range the stability rule allows. Eight predictors are drawn as blue circles and titled stable. Could not afford a doctor is drawn as gray squares and titled no association. Cholesterol checked in past 5 years is drawn as orange triangles and titled changed, and its points rise above the band in 2021."
+
+# Keep the odds ratios of the two-category predictors, with readable labels
+two_level_labels <- c(
+  Sex = "Male",
+  NoDocbcCost = "Could not afford a doctor",
+  Smoker = "Has smoked 100 cigarettes",
+  PhysActivity = "Physically active",
+  HighBP = "High blood pressure",
+  HighChol = "High cholesterol",
+  CholCheck = "Cholesterol checked in past 5 years",
+  Stroke = "Stroke",
+  HeartDiseaseorAttack = "Heart disease or heart attack",
+  DiffWalk = "Difficulty walking"
+)
+two_level_terms <- tibble(
+  label = unname(two_level_labels),
+  term = map_chr(
+    names(two_level_labels),
+    \(name) paste0(name, levels(model_data[[name]])[2])
+  )
+)
+two_level_odds <- inner_join(yearly_odds, two_level_terms, by = "term")
+stopifnot(nrow(two_level_odds) == 50)
+
+# Look up one predictor's odds ratio in one year, for the text below
+odds_of <- function(label_name, year_name) {
+  two_level_odds |>
+    filter(label == label_name, year == year_name) |>
+    pull(odds_ratio)
+}
+
+# Apply the stability rule to each predictor
+two_level_stability <- two_level_odds |>
+  group_by(label) |>
+  summarise(
+    ratio = max(odds_ratio) / min(odds_ratio),
+    verdict = factor(verdict_for(odds_ratio), levels = verdict_levels)
+  )
+
+# Count the predictors with one verdict and list their names, for the text below
+verdict_names <- function(verdict_name) {
+  two_level_stability |>
+    filter(verdict == verdict_name) |>
+    pull(label)
+}
+
+# Express each odds ratio relative to the predictor's own average, and mark the range the rule allows
+two_level_plot <- two_level_odds |>
+  left_join(two_level_stability, by = "label") |>
+  group_by(label) |>
+  mutate(
+    average = exp(mean(log(odds_ratio))),
+    relative = odds_ratio / average,
+    relative_lower = lower / average,
+    relative_upper = upper / average,
+    band_low = min(relative),
+    band_high = min(relative) * stability_limit,
+    value_label = if_else(year %in% c("2015", "2023"), sprintf("%.2f", odds_ratio), "")
+  ) |>
+  ungroup() |>
+  mutate(panel = fct_reorder(paste0(label, ": ", verdict), ratio))
+
+# Plot each predictor's relative odds ratio across the survey years, with the allowed range
+ggplot(two_level_plot, aes(year, relative, group = 1)) +
+  geom_rect(
+    data = distinct(two_level_plot, panel, band_low, band_high),
+    aes(xmin = -Inf, xmax = Inf, ymin = band_low, ymax = band_high),
+    fill = grey, inherit.aes = FALSE
+  ) +
+  geom_line(colour = "grey60") +
+  geom_linerange(aes(ymin = relative_lower, ymax = relative_upper, colour = verdict), linewidth = 1) +
+  geom_point(aes(colour = verdict, shape = verdict), size = 2.5) +
+  geom_text(aes(y = Inf, label = value_label), vjust = 1.4, size = 3, colour = "grey20") +
+  scale_colour_manual(
+    values = c(Stable = blue, `No association` = "grey45", Changed = orange), drop = FALSE
+  ) +
+  scale_shape_manual(values = c(Stable = 16, `No association` = 15, Changed = 17), drop = FALSE) +
+  scale_x_discrete(labels = \(year) paste0("'", substr(year, 3, 4))) +
+  scale_y_log10(
+    breaks = c(0.8, 0.9, 1, 1.1, 1.2, 1.3),
+    expand = expansion(mult = c(0.05, 0.18))
+  ) +
+  facet_wrap(~panel, ncol = 5, labeller = label_wrap_gen(24)) +
+  labs(
+    x = "Survey year",
+    y = "Odds ratio relative to the predictor's\nown five-year average (log scale)",
+    colour = NULL, shape = NULL
+  ) +
+  theme(legend.position = "top")
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+A predictor whose points all stay inside its gray band has changed by less
+than the limit of 1.2. This holds for
+`r length(verdict_names("Stable")) + length(verdict_names("No association"))`
+of the 10 predictors, and for most of them the points sit in a nearly flat
+line well inside the band. Two patterns stand out within the band: being
+physically active steps down in 2021 and stays there, and smoking history
+slopes gently downward across all five surveys. Only
+`r tolower(knitr::combine_words(verdict_names("Changed")))` leaves its
+band, in 2021, and its intervals are several times wider than those of any
+other predictor, so its movement is the least certain in the figure. The
+overall picture is one of steady associations: the links between these
+predictors and diabetes look much the same in 2023 as in 2015.
+:::
+
+The table gives the exact odds ratios and the verdict of the stability rule.
+
+```{r}
+#| label: tbl-two-level-stability
+#| tbl-cap: "Odds ratios for diabetes of the two-category predictors by survey year, with the stability verdict."
+
+# Show the odds ratios by year with the verdict
+two_level_odds |>
+  select(label, year, odds_ratio) |>
+  pivot_wider(names_from = year, values_from = odds_ratio) |>
+  left_join(two_level_stability, by = "label") |>
+  arrange(ratio) |>
+  transmute(
+    Predictor = label,
+    across(all_of(survey_years), \(value) sprintf("%.2f", value)),
+    `Largest ÷ smallest` = sprintf("%.2f", ratio),
+    Verdict = as.character(verdict)
+  ) |>
+  flextable() |>
+  autofit()
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+Of the 10 two-category predictors, `r length(verdict_names("Stable"))` are
+stable. The strongest of them hardly move: the odds ratio for high blood
+pressure is `r sprintf("%.2f", odds_of("High blood pressure", "2015"))` in
+2015 and `r sprintf("%.2f", odds_of("High blood pressure", "2023"))` in
+2023, and for high cholesterol it is
+`r sprintf("%.2f", odds_of("High cholesterol", "2015"))` and
+`r sprintf("%.2f", odds_of("High cholesterol", "2023"))`. Two stable
+predictors still show a direction worth noting. Being physically active
+goes from `r sprintf("%.2f", odds_of("Physically active", "2015"))` to
+`r sprintf("%.2f", odds_of("Physically active", "2023"))`, with the step
+coming in 2021, and smoking history drifts from
+`r sprintf("%.2f", odds_of("Has smoked 100 cigarettes", "2015"))` to
+`r sprintf("%.2f", odds_of("Has smoked 100 cigarettes", "2023"))`.
+`r knitr::combine_words(verdict_names("No association"))` has no
+association with diabetes in any year once the other predictors are taken
+into account, so the link seen in the exploratory analysis reflects other
+characteristics of these respondents, such as income. Only
+`r tolower(knitr::combine_words(verdict_names("Changed")))` is classed as
+changed, rising from
+`r sprintf("%.2f", odds_of("Cholesterol checked in past 5 years", "2015"))`
+in 2015 to
+`r sprintf("%.2f", odds_of("Cholesterol checked in past 5 years", "2021"))`
+in 2021. Its intervals are wide and overlap, because few respondents have
+not had a check, so this change may be chance. The fall in the model's
+performance after 2017 is therefore not explained by these predictors.
+:::
+
+### Predictors with several categories
+
+Six predictors have more than two categories. Each category is compared
+with the predictor's most common category in 2015, which gives a large and
+steady comparison group. The figure shows the odds ratio of every category
+in each survey year. Where the lines for the five years lie on top of each
+other, the pattern across categories has not changed.
+
+```{r}
+#| label: fig-grouped-odds
+#| fig-width: 10
+#| fig-height: 7
+#| fig-cap: "Odds ratio for diabetes of every category of the six grouped predictors, in each survey year. Each category is compared with the predictor's most common category in 2015, shown as an open circle at 1. All panels share one scale, so a flat line close to 1 means the predictor separates respondents only a little."
+#| fig-alt: "Six line charts, one for each grouped predictor: age, general health, education, household income, days mental health was not good and days physical health was not good. Each has the categories along the horizontal axis and the odds ratio for diabetes on a log scale, with one line per survey year, and all panels share one vertical scale. 2015 is blue, 2023 is orange and the years between are gray. The lines for the five years lie close together in every panel. Age and general health span the widest range, from about 0.15 to 1.4 and from 0.5 to 3.7. Education, household income and the two day counts stay close to 1. The comparison group is marked by an open circle at 1."
+
+# Keep the odds ratios of the grouped predictors, with readable labels and the categories in their natural order
+grouped_labels <- c(
+  Age = "Age",
+  GenHlth = "General health",
+  Education = "Education",
+  Income = "Household income",
+  MentHlth = "Days mental health was not good",
+  PhysHlth = "Days physical health was not good"
+)
+grouped_terms <- map(grouped_predictors, \(name) {
+  tibble(
+    predictor = unname(grouped_labels[name]),
+    category = levels(model_data[[name]]),
+    term = paste0(name, category)
+  )
+}) |>
+  list_rbind() |>
+  mutate(position = row_number())
+grouped_odds <- inner_join(yearly_odds, grouped_terms, by = "term") |>
+  mutate(comparison_group = FALSE)
+stopifnot(nrow(grouped_odds) == 27 * 5)
+
+# Add the comparison group of each predictor, whose odds ratio is 1 by definition
+comparison_rows <- grouped_terms |>
+  anti_join(grouped_odds, by = "term") |>
+  crossing(year = survey_years) |>
+  mutate(odds_ratio = 1, lower = 1, upper = 1, comparison_group = TRUE)
+stopifnot(nrow(comparison_rows) == 6 * 5)
+grouped_plot <- bind_rows(grouped_odds, comparison_rows) |>
+  mutate(
+    category = fct_reorder(category, position),
+    predictor = factor(predictor, levels = grouped_labels)
+  )
+
+# Look up one category's odds ratio in one year, for the text below
+grouped_odds_of <- function(predictor_name, category_name, year_name) {
+  grouped_odds |>
+    filter(predictor == predictor_name, category == category_name, year == year_name) |>
+    pull(odds_ratio)
+}
+
+# Plot the odds ratio of every category, with one line per survey year
+period_levels <- c("2015", "2017, 2019 and 2021", "2023")
+period_colours <- set_names(c(blue, "grey70", orange), period_levels)
+grouped_plot <- grouped_plot |>
+  mutate(period = factor(
+    if_else(year %in% c("2015", "2023"), year, period_levels[2]),
+    levels = period_levels
+  ))
+first_and_last <- filter(grouped_plot, year %in% c("2015", "2023"))
+ggplot(mapping = aes(category, odds_ratio, group = year, colour = period)) +
+  geom_hline(yintercept = 1, colour = "grey60") +
+  geom_line(data = filter(grouped_plot, !year %in% c("2015", "2023")), linewidth = 0.6) +
+  geom_line(data = first_and_last, linewidth = 1) +
+  geom_point(data = filter(first_and_last, !comparison_group), size = 2) +
+  geom_point(
+    data = filter(first_and_last, comparison_group, year == "2015"),
+    shape = 21, colour = "grey30", fill = "white", size = 3, stroke = 1
+  ) +
+  scale_colour_manual(values = period_colours, drop = FALSE) +
+  scale_y_log10(breaks = c(0.2, 0.5, 1, 2, 3)) +
+  facet_wrap(~predictor, scales = "free_x", ncol = 3) +
+  labs(
+    x = NULL,
+    y = "Odds ratio for diabetes, compared with\nthe most common category (log scale)",
+    colour = "Survey year"
+  ) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1), legend.position = "top")
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+Two predictors separate respondents strongly. The odds of diabetes rise
+steeply with age up to the seventies, and with poorer general health, from
+`r sprintf("%.2f", grouped_odds_of("General health", "Excellent", "2015"))`
+for excellent health to
+`r sprintf("%.2f", grouped_odds_of("General health", "Poor", "2015"))` for
+poor health in 2015, each compared with very good health. Education,
+household income and the two day counts stay close to 1 once the other
+predictors are taken into account. In every panel the lines for the five
+survey years lie almost on top of each other, so the shape of each
+association is the same in 2023 as in 2015. One small difference is
+systematic: for general health the 2023 line is flatter than the 2015
+line, higher at excellent health and lower at poor health.
+:::
+
+The table gives the exact odds ratios and the verdict of the stability
+rule for each category.
+
+```{r}
+#| label: tbl-grouped-stability
+#| tbl-cap: "Odds ratios for diabetes of every category of the grouped predictors by survey year, compared with the predictor's most common category in 2015, with the stability verdict."
+
+# Apply the stability rule to each category
+grouped_stability <- grouped_odds |>
+  group_by(predictor, category, position) |>
+  summarise(
+    ratio = max(odds_ratio) / min(odds_ratio),
+    verdict = factor(verdict_for(odds_ratio), levels = verdict_levels),
+    .groups = "drop"
+  )
+
+# Count the categories with each verdict within each predictor, for the text below
+grouped_verdicts <- count(grouped_stability, predictor, verdict)
+verdict_total <- function(verdict_name) sum(grouped_stability$verdict == verdict_name)
+
+# Show the odds ratios by year with the verdict
+grouped_odds |>
+  select(predictor, category, position, year, odds_ratio) |>
+  pivot_wider(names_from = year, values_from = odds_ratio) |>
+  left_join(grouped_stability, by = c("predictor", "category", "position")) |>
+  arrange(position) |>
+  transmute(
+    Predictor = predictor,
+    Category = category,
+    across(all_of(survey_years), \(value) sprintf("%.2f", value)),
+    `Largest ÷ smallest` = sprintf("%.2f", ratio),
+    Verdict = as.character(verdict)
+  ) |>
+  flextable() |>
+  merge_v(j = "Predictor") |>
+  valign(j = "Predictor", valign = "top") |>
+  autofit()
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+By the stability rule, `r verdict_total("Stable")` of the
+`r nrow(grouped_stability)` categories are stable,
+`r verdict_total("No association")` has no association and
+`r verdict_total("Changed")` are classed as changed. The changed
+categories need care. Ages 25 to 29 hold few respondents with diabetes, so
+their odds ratio moves by chance. Ages 80 or older and 14 to 30 days of
+poor physical health have odds ratios close to 1 that cross it, while
+their size changes little. Verdicts on single categories also miss a shift
+that neighboring categories share. For general health, the odds of
+diabetes in poor health are
+`r sprintf("%.1f", grouped_odds_of("General health", "Poor", "2015") / grouped_odds_of("General health", "Excellent", "2015"))`
+times those in excellent health in 2015, and
+`r sprintf("%.1f", grouped_odds_of("General health", "Poor", "2023") / grouped_odds_of("General health", "Excellent", "2023"))`
+times in 2023. The table shows a similar narrowing between the older and
+the middle-aged groups in 2021 and 2023. Age and general health are the
+two strongest predictors, so a smaller contrast between their categories
+is a likely reason why the model separates respondents less well in the
+later years. The contrasts for education grew slightly over the same
+period, and the contrast for the lowest income band shrank slightly.
+:::
+
+### Body mass index
+
+BMI enters the model as a curve, so its association with diabetes cannot
+be given as one odds ratio. The figure shows the curve fitted in each
+survey year, as the odds of diabetes relative to a BMI of 25.
+
+```{r}
+#| label: fig-bmi-by-year
+#| fig-width: 8
+#| fig-height: 5
+#| fig-cap: "Odds of diabetes across BMI in each survey year, relative to a BMI of 25. Above a BMI of 25 the curve is lower at each later survey, so the association between BMI and diabetes has weakened."
+#| fig-alt: "Line chart of the odds of diabetes relative to a BMI of 25, for BMI from 15 to 60, on a log scale, with one curve per survey year. All curves cross 1 at a BMI of 25 and rise steeply before leveling off near 50. Above 25 the blue 2015 curve is the highest, reaching about 4 at a BMI of 45, the gray curves for 2017, 2019 and 2021 lie below it in order, and the orange 2023 curve is the lowest, reaching about 2.9."
+
+# Calculate each year's odds of diabetes across BMI, relative to a BMI of 25
+yearly_bmi <- imap(yearly_models, \(model, year) {
+  log_odds <- predict(model, newdata = bmi_profile)
+  tibble(
+    year = year,
+    BMI = bmi_profile$BMI,
+    relative_odds = unname(exp(log_odds - log_odds[bmi_profile$BMI == 25]))
+  )
+}) |>
+  list_rbind() |>
+  mutate(period = factor(
+    if_else(year %in% c("2015", "2023"), year, period_levels[2]),
+    levels = period_levels
+  ))
+
+# Look up one year's relative odds at one BMI, for the text below
+bmi_odds_at <- function(year_name, bmi) {
+  yearly_bmi |>
+    filter(year == year_name, BMI == bmi) |>
+    pull(relative_odds)
+}
+
+# Plot the BMI curve of every survey year
+bmi_first_and_last <- filter(yearly_bmi, year %in% c("2015", "2023"))
+ggplot(mapping = aes(BMI, relative_odds, group = year, colour = period)) +
+  geom_hline(yintercept = 1, colour = "grey60") +
+  geom_line(data = filter(yearly_bmi, !year %in% c("2015", "2023")), linewidth = 0.6) +
+  geom_line(data = bmi_first_and_last, linewidth = 1) +
+  geom_text(
+    data = filter(bmi_first_and_last, BMI == 60),
+    aes(label = year), hjust = -0.2, size = 3.3, show.legend = FALSE
+  ) +
+  scale_colour_manual(values = period_colours, drop = FALSE) +
+  scale_x_continuous(expand = expansion(mult = c(0.02, 0.08))) +
+  scale_y_log10() +
+  labs(
+    x = "Body mass index",
+    y = "Odds of diabetes relative to a BMI of 25 (log scale)",
+    colour = "Survey year"
+  ) +
+  theme(legend.position = "top")
+```
+
+The table reads the curves at five BMI values and applies the stability
+rule to each.
+
+```{r}
+#| label: tbl-bmi-stability
+#| tbl-cap: "Odds of diabetes at five BMI values relative to a BMI of 25, by survey year, with the stability verdict."
+
+# Apply the stability rule to the relative odds at selected BMI values
+bmi_values <- c(20, 30, 35, 40, 45)
+bmi_stability <- yearly_bmi |>
+  filter(BMI %in% bmi_values) |>
+  group_by(BMI) |>
+  summarise(
+    ratio = max(relative_odds) / min(relative_odds),
+    verdict = factor(verdict_for(relative_odds), levels = verdict_levels)
+  )
+
+# Show the relative odds by year with the verdict
+yearly_bmi |>
+  filter(BMI %in% bmi_values) |>
+  select(BMI, year, relative_odds) |>
+  pivot_wider(names_from = year, values_from = relative_odds) |>
+  left_join(bmi_stability, by = "BMI") |>
+  transmute(
+    `BMI compared with 25` = as.character(BMI),
+    across(all_of(survey_years), \(value) sprintf("%.2f", value)),
+    `Largest ÷ smallest` = sprintf("%.2f", ratio),
+    Verdict = as.character(verdict)
+  ) |>
+  flextable() |>
+  autofit()
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+BMI is the predictor whose association with diabetes has changed most. At
+a BMI of 35, the odds of diabetes are
+`r sprintf("%.2f", bmi_odds_at("2015", 35))` times those at a BMI of 25 in
+2015 and `r sprintf("%.2f", bmi_odds_at("2023", 35))` times in 2023, and
+the value is lower at every survey in between. The change grows with BMI:
+at 45 the figure falls from `r sprintf("%.2f", bmi_odds_at("2015", 45))`
+to `r sprintf("%.2f", bmi_odds_at("2023", 45))`.
+`r sum(bmi_stability$verdict == "Changed")` of the
+`r nrow(bmi_stability)` BMI values are classed as changed, and unlike the
+borderline cases among the other predictors, these changes are well beyond
+the limit and all in one direction. Below a BMI of 30 the association is
+stable. A high BMI therefore marks out respondents with diabetes less
+strongly in 2023 than in 2015, which is a second likely reason for the
+fall in the model's performance. The data do not show why. More
+respondents with a high BMI and no diabetes, weight loss after diagnosis,
+and changes in who takes part in the survey are all possible, and none of
+them was tested here.
+:::
+
+### Summary of all 17 predictors
+
+The three parts above are brought together here. For each predictor, the
+figure shows its largest change across the survey years, and the table
+gives the number of its values with each verdict.
+
+```{r}
+#| label: fig-stability-summary
+#| fig-width: 8
+#| fig-height: 6
+#| fig-cap: "Largest change across survey years in the association of each predictor with diabetes. For each predictor, the largest yearly odds ratio is divided by the smallest, taking its most-changed category. The dashed line marks the limit of 1.2. A predictor to the left of the line can still be classed as changed when one of its odds ratios lies on the other side of 1 in some year, as for days physical health was not good."
+#| fig-alt: "Dot chart with the 17 predictors on the vertical axis, ordered from least to most change, and the largest yearly odds ratio divided by the smallest on the horizontal axis. A dashed vertical line marks the limit of 1.2. Most predictors are blue circles to the left of the line. Body mass index at 1.41, age at 1.34 and cholesterol checked in past 5 years at 1.32 are orange triangles to the right of the line. Days physical health was not good is an orange triangle at 1.09, left of the line. General health lies on the line at 1.20, and high blood pressure is lowest at 1.02."
+
+# Bring together the verdicts of the two-category predictors, the grouped predictors and BMI
+all_verdicts <- bind_rows(
+  transmute(two_level_stability, predictor = as.character(label), ratio, verdict),
+  transmute(grouped_stability, predictor = as.character(predictor), ratio, verdict),
+  transmute(bmi_stability, predictor = "Body mass index", ratio, verdict)
+)
+
+# Summarize each predictor by its number of values with each verdict and its largest change
+summary_levels <- c("Stable", "No association", "Changed in part", "Changed")
+stability_summary <- all_verdicts |>
+  group_by(predictor) |>
+  summarise(
+    values = n(),
+    stable = sum(verdict == "Stable"),
+    no_association = sum(verdict == "No association"),
+    changed = sum(verdict == "Changed"),
+    largest_change = max(ratio)
+  ) |>
+  mutate(summary = factor(
+    case_when(
+      changed == values ~ "Changed",
+      changed > 0 ~ "Changed in part",
+      no_association == values ~ "No association",
+      .default = "Stable"
+    ),
+    levels = summary_levels
+  ))
+stopifnot(nrow(stability_summary) == 17)
+
+# Count the predictors with one summary verdict and list their names, for the text below
+summary_names <- function(summary_name) {
+  stability_summary |>
+    filter(summary == summary_name) |>
+    pull(predictor)
+}
+
+# Plot each predictor's largest change against the limit of 1.2
+stability_summary |>
+  mutate(predictor = fct_reorder(predictor, largest_change)) |>
+  ggplot(aes(largest_change, predictor, colour = summary, shape = summary)) +
+  geom_vline(xintercept = stability_limit, colour = "grey50", linetype = "dashed") +
+  geom_segment(aes(x = 1, xend = largest_change, yend = predictor), linewidth = 0.8) +
+  geom_point(size = 3, stroke = 1.2) +
+  geom_text(
+    aes(label = sprintf("%.2f", largest_change)),
+    hjust = -0.5, size = 3.2, colour = "grey20"
+  ) +
+  annotate(
+    "text",
+    x = stability_limit, y = -Inf, vjust = -0.8, hjust = -0.1,
+    size = 3.2, colour = "grey30", label = "Limit: 1.2"
+  ) +
+  scale_colour_manual(
+    values = c(
+      Stable = blue, `No association` = "grey45",
+      `Changed in part` = orange, Changed = orange
+    ),
+    drop = FALSE
+  ) +
+  scale_shape_manual(
+    values = c(Stable = 16, `No association` = 15, `Changed in part` = 2, Changed = 17),
+    drop = FALSE
+  ) +
+  scale_x_continuous(expand = expansion(mult = c(0.02, 0.12))) +
+  labs(
+    x = "Largest yearly value divided by the smallest",
+    y = NULL, colour = NULL, shape = NULL
+  ) +
+  theme(legend.position = "top")
+```
+
+The table gives the same summary with the counts behind it.
+
+```{r}
+#| label: tbl-stability-summary
+#| tbl-cap: "Stability of the association of each predictor with diabetes across the five survey years."
+
+# Show the summary of every predictor, with its group
+predictor_lookup <- tibble(
+  Predictor = c(names(two_level_labels), names(grouped_labels), "BMI"),
+  predictor = c(unname(two_level_labels), unname(grouped_labels), "Body mass index")
+) |>
+  left_join(predictor_groups, by = "Predictor")
+stopifnot(nrow(predictor_lookup) == 17, !anyNA(predictor_lookup$Group))
+stability_summary |>
+  left_join(select(predictor_lookup, predictor, Group), by = "predictor") |>
+  mutate(Group = factor(Group, levels = unique(predictor_groups$Group))) |>
+  arrange(Group, largest_change) |>
+  transmute(
+    Group = as.character(Group),
+    Predictor = predictor,
+    `Values judged` = values,
+    Stable = stable,
+    `No association` = no_association,
+    Changed = changed,
+    `Largest ÷ smallest` = sprintf("%.2f", largest_change),
+    Summary = as.character(summary)
+  ) |>
+  flextable() |>
+  merge_v(j = "Group") |>
+  valign(j = "Group", valign = "top") |>
+  autofit()
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+Of the 17 predictors, `r length(summary_names("Stable"))` are stable
+across the five surveys, `r length(summary_names("No association"))` has
+no association with diabetes in any year, and
+`r length(summary_names("Changed in part")) + length(summary_names("Changed"))`
+are classed as changed in whole or in part. These last four are not alike.
+Body mass index is the one clear change: the odds of diabetes at a BMI of
+35 compared with 25 fall from
+`r sprintf("%.2f", bmi_odds_at("2015", 35))` in 2015 to
+`r sprintf("%.2f", bmi_odds_at("2023", 35))` in 2023, the fall is seen at
+every survey, and it is larger at higher BMI. The cholesterol check passes
+the limit, but its intervals are wide, so chance cannot be ruled out. Age
+is classed as changed in
+`r stability_summary$changed[stability_summary$predictor == "Age"]` of its
+`r stability_summary$values[stability_summary$predictor == "Age"]` groups:
+one holds few respondents with diabetes, and the other has an odds ratio
+close to 1 that crosses it. Days of poor physical health is in the same
+position, with a largest change of only
+`r sprintf("%.2f", stability_summary$largest_change[stability_summary$predictor == "Days physical health was not good"])`.
+General health sits exactly at the limit, and the contrast between its
+best and worst categories narrowed. The associations between these
+predictors and diabetes are therefore largely the same in 2023 as in 2015.
+The main exception is body mass index, which marks out respondents with
+diabetes less strongly than it did. Together with the narrowing contrasts
+in general health and age, this is consistent with the lower performance
+of the model in the later years. These are associations among survey
+respondents, and part of any change may come from differences in how the
+later surveys were collected and prepared.
+:::
+
+## Final evaluation on the test data
+
+Everything above used the training data. This step opens the test data for
+the first and only time. For each survey year, the chosen model is fitted
+on that year's full training data and then scored once on that year's test
+data. Nothing is tuned on the test data: the BMI flexibility is the one
+chosen most often in that year's cross-validation, and the cutoff for
+`r specificity_label` specificity is set on the training data. The results
+are saved, so later renders of this document read the saved results and do
+not open the test data again.
+
+```{r}
+#| label: test-evaluation
+
+# Fit the chosen model on one year's full training data, set the cutoff there, and score that year's test data once
+evaluate_year <- function(survey_year, test_data) {
+  training <- filter(yearly_data, Year == survey_year)
+  testing <- filter(test_data, Year == survey_year)
+  chosen_flexibility <- yearly_folds |>
+    filter(year == survey_year) |>
+    count(flexibility, sort = TRUE)
+  model <- fit_chosen(training, chosen_flexibility$flexibility[1])
+  cutoff <- cutoff_for(predict_logistic(model, training), training$diabetes == 1)
+  measures_of(predict_logistic(model, testing), testing$diabetes == 1, cutoff) |>
+    mutate(
+      year = survey_year,
+      flexibility = chosen_flexibility$flexibility[1],
+      training_respondents = nrow(training),
+      test_respondents = nrow(testing),
+      .before = 1
+    )
+}
+
+# Evaluate every survey year and stack the results, unless saved results exist
+test_results_file <- "results/test_evaluation.rds"
+if (file.exists(test_results_file)) {
+  test_results <- readRDS(test_results_file)
+} else {
+  # Load the test data; this is the only place in the project where it is opened
+  test_raw <- read_rds("data/processed/test/test.rds")
+
+  # Stop if the test data are not the size saved by the data preparation step
+  stopifnot(nrow(test_raw) == 256395, ncol(test_raw) == 19, identical(names(test_raw), names(train)))
+
+  # Prepare the test predictors exactly as the training predictors were prepared
+  test_data <- test_raw |>
+    mutate(across(
+      c(MentHlth, PhysHlth),
+      \(days) cut(days, breaks = c(-Inf, 0, 13, 30), labels = day_bands)
+    )) |>
+    mutate(diabetes = as.integer(Diabetes_binary == "Yes"))
+
+  test_results <- map(survey_years, \(survey_year) evaluate_year(survey_year, test_data)) |>
+    list_rbind()
+
+  # Save the test results when they have just been computed
+  saveRDS(test_results, test_results_file)
+}
+
+# Stop if any survey year is absent from the test results
+stopifnot(identical(test_results$year, survey_years))
+```
+
+The test data hold `r format(sum(test_results$test_respondents), big.mark = ",")`
+respondents, between `r format(min(test_results$test_respondents), big.mark = ",")`
+and `r format(max(test_results$test_respondents), big.mark = ",")` in each
+survey year. The table puts each test result beside the cross-validated
+result from the training data.
+
+```{r}
+#| label: tbl-test-performance
+#| tbl-cap: "Results of the chosen model on the test data of each survey year, beside the cross-validated results from the training data."
+
+# Put the test result beside the cross-validated result for each year
+test_long <- test_results |>
+  select(year, all_of(names(measure_labels))) |>
+  pivot_longer(-year, names_to = "measure", values_to = "test")
+test_comparison <- yearly_summary |>
+  select(year, measure, cross_validated = mean) |>
+  inner_join(test_long, by = c("year", "measure")) |>
+  mutate(difference = test - cross_validated)
+
+# Look up one test result, the largest gap between test and cross-validated AUC, and the largest standard error of the cross-validated AUC, for the text below
+test_value <- function(year_name, measure_name) {
+  test_comparison |>
+    filter(year == year_name, measure == measure_name) |>
+    pull(test)
+}
+largest_auc_gap <- test_comparison |>
+  filter(measure == "auc") |>
+  pull(difference) |>
+  abs() |>
+  max()
+largest_auc_error <- max(yearly_summary$se[yearly_summary$measure == "auc"])
+
+# Show the comparison as a table
+test_comparison |>
+  filter(measure %in% c("auc", "sensitivity", "specificity", "calibration_slope")) |>
+  mutate(
+    Measure = factor(unname(measure_labels[measure]), levels = measure_labels),
+    across(c(cross_validated, test), \(value) sprintf("%.4f", value)),
+    difference = sprintf("%+.4f", difference)
+  ) |>
+  arrange(Measure, year) |>
+  select(
+    Measure, `Survey year` = year, `Cross-validated` = cross_validated,
+    Test = test, Difference = difference
+  ) |>
+  flextable() |>
+  merge_v(j = "Measure") |>
+  valign(j = "Measure", valign = "top") |>
+  set_table_properties(layout = "autofit", width = 1)
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+On the test data the chosen model reaches an AUC of
+`r sprintf("%.3f", test_value("2015", "auc"))` in 2015,
+`r sprintf("%.3f", test_value("2017", "auc"))` in 2017,
+`r sprintf("%.3f", test_value("2019", "auc"))` in 2019,
+`r sprintf("%.3f", test_value("2021", "auc"))` in 2021 and
+`r sprintf("%.3f", test_value("2023", "auc"))` in 2023. Its sensitivity is
+`r scales::percent(test_value("2015", "sensitivity"), accuracy = 0.1)` in
+2015 and
+`r scales::percent(test_value("2023", "sensitivity"), accuracy = 0.1)` in
+2023. The largest difference between the test and the cross-validated AUC
+in any year is `r sprintf("%.4f", largest_auc_gap)`, so the two sets of
+results
+`r if (largest_auc_gap <= 0.01) "are within 0.01 of each other in every year" else "differ by more than 0.01 in at least one year"`.
+For comparison, the standard error of the cross-validated AUC is at most
+`r sprintf("%.4f", largest_auc_error)`. These test results are reported as
+they came out. The model was fixed
+before the test data were opened and was not changed afterwards.
+:::
+
+The figure shows the two sets of AUC values across the survey years.
+
+```{r}
+#| label: fig-test-performance
+#| fig-width: 8
+#| fig-height: 4
+#| fig-cap: "AUC of the chosen model in each survey year: cross-validated on the training data, and measured once on the test data. The scale does not start at zero."
+#| fig-alt: "Line chart with two lines across the five survey years from 2015 to 2023. One line shows the cross-validated AUC from the training data and the other the AUC measured on the test data, with the value printed beside each point."
+
+# Draw the cross-validated and the test AUC of each year side by side
+source_labels <- c(cross_validated = "Cross-validated on training data", test = "Test data")
+side_by_side <- position_dodge(width = 0.5)
+test_comparison |>
+  filter(measure == "auc") |>
+  pivot_longer(c(cross_validated, test), names_to = "source", values_to = "auc") |>
+  mutate(source = factor(unname(source_labels[source]), levels = source_labels)) |>
+  ggplot(aes(year, auc, colour = source, shape = source, group = source)) +
+  geom_line(position = side_by_side) +
+  geom_point(position = side_by_side, size = 3) +
+  geom_text(
+    aes(label = sprintf("%.3f", auc), hjust = if_else(source == source_labels[["test"]], -0.3, 1.3)),
+    position = side_by_side, size = 3.3, show.legend = FALSE
+  ) +
+  scale_colour_manual(values = c(blue, orange)) +
+  scale_shape_manual(values = c(16, 17)) +
+  scale_x_discrete(expand = expansion(add = 0.8)) +
+  scale_y_continuous(expand = expansion(mult = 0.15)) +
+  labs(x = "Survey year", y = "AUC", colour = NULL, shape = NULL) +
+  theme(legend.position = "top")
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+The figure shows the path of the AUC across the survey years in both sets
+of results. From 2015 to 2023 the AUC changes by
+`r sprintf("%+.3f", test_value("2023", "auc") - test_value("2015", "auc"))`
+on the test data and by
+`r sprintf("%+.3f", yearly_average("2023", "auc") - yearly_average("2015", "auc"))`
+in cross-validation. The test data played no part in choosing the model,
+its settings or its cutoff, so the test results are the final measure of
+how the chosen model performs in each year.
+:::
+
+## Save the results for the slides
+
+This step saves the result tables and the figures of this document, so the
+slides can show them without fitting any model again. 
+
+```{r}
+#| label: save-slide-results
+
+# Collect the tables the slides need: model comparison, yearly performance, odds ratios with verdicts, BMI curve, stability summary, test results
+slide_results <- list(
+  model_comparison = ladder_summary,
+  chosen_model = chosen_model,
+  auc_threshold = auc_threshold,
+  selected_predictors = selected_predictors,
+  yearly_performance = yearly_summary,
+  two_level_odds = two_level_odds,
+  two_level_stability = two_level_stability,
+  grouped_odds = grouped_odds,
+  grouped_stability = grouped_stability,
+  bmi_odds = filter(yearly_bmi, BMI %in% bmi_values),
+  bmi_stability = bmi_stability,
+  stability_summary = stability_summary,
+  test_performance = test_comparison,
+  stability_limit = stability_limit,
+  target_specificity = target_specificity
+)
+
+# Stop if any of these tables is empty
+slide_tables <- keep(slide_results, is.data.frame)
+stopifnot(all(map_int(slide_tables, nrow) > 0))
+
+# Save them as one file for the slides
+write_rds(slide_results, "results/slide_results.rds")
+
+# Save each figure the slides use as an image file
+figure_dir <- "results/figures"
+dir.create(figure_dir, showWarnings = FALSE)
+rendered_figures <- list.files(".", pattern = "^fig-.*\\.png$", recursive = TRUE, full.names = TRUE) |>
+  str_subset("03_modeling_files")
+saved_figures <- file.copy(rendered_figures, figure_dir, overwrite = TRUE)
+```
+
+This step saved `r length(slide_tables)` tables and `r sum(saved_figures)` figures.

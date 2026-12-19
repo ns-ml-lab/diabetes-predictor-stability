@@ -1,0 +1,757 @@
+---
+title: "Data Preparation"
+subtitle: "Diabetes Health Indicators, BRFSS 2015–2023"
+author: "NS ML Lab"
+date: today
+format:
+  html:
+    embed-resources: true
+    toc: true
+    number-sections: true
+    code-fold: true
+execute:
+  warning: false
+---
+
+## Setup
+
+This section loads the R packages used in this document, names the folders that
+hold the raw survey files and the prepared training and test data, and confirms
+that the raw files are present before any work begins.
+
+```{r}
+#| label: setup
+#| message: false
+
+# Load the packages for reading, cleaning and summarizing the survey files
+library(tidyverse)
+library(flextable)
+
+# Name the folders this file reads from and writes to
+raw_dir   <- "data/raw"
+train_dir <- "data/processed/train"
+test_dir  <- "data/processed/test"
+
+# Stop with a clear message if the raw survey files are missing
+raw_files <- list.files(raw_dir, pattern = "\\.csv$", full.names = TRUE)
+if (length(raw_files) == 0) {
+  stop("No CSV files found in data/raw. Download the Kaggle dataset there first.")
+}
+```
+
+## Load the survey files
+
+The dataset has one file per survey year. This step reads all five files and
+labels each one with its year, so that later steps can work through the years
+one at a time.
+
+```{r}
+#| label: load-files
+
+# Read each yearly survey file and keep track of which year it came from
+years <- str_extract(basename(raw_files), "\\d{4}")
+
+surveys <- raw_files |>
+  set_names(years) |>
+  map(read_csv, show_col_types = FALSE)
+```
+
+Before using the files, we confirm that each one has the number of rows and
+columns reported by the dataset author on Kaggle. A mismatch would mean the
+download is incomplete or the files differ from their description.
+
+```{r}
+#| label: tbl-file-check
+#| tbl-cap: "Rows and columns found in each survey file, compared with the figures reported by the dataset author."
+
+# Confirm each file has the rows and columns the Kaggle author reports
+
+# Figures stated on the dataset's Kaggle page
+reported <- tibble(
+  Year               = c("2015", "2017", "2019", "2021", "2023"),
+  `Rows reported`    = c(253680L, 275854L, 243317L, 236378L, 272769L),
+  `Columns reported` = c(22L, 22L, 22L, 22L, 18L)
+)
+
+# Figures found in the downloaded files, set beside the stated ones
+file_check <- tibble(
+  Year            = names(surveys),
+  `Rows found`    = map_int(surveys, nrow),
+  `Columns found` = map_int(surveys, ncol)
+) |>
+  left_join(reported, by = "Year") |>
+  relocate(`Rows reported`, .after = `Rows found`) |>
+  mutate(Match = if_else(
+    `Rows found` == `Rows reported` & `Columns found` == `Columns reported`,
+    "Yes", "No"
+  ))
+
+# Show the comparison as a table
+file_check |>
+  flextable() |>
+  autofit()
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+All five files match the author's reported figures exactly. Together they hold
+`r format(sum(map_int(surveys, nrow)), big.mark = ",")` respondents. The 2023
+file has `r ncol(surveys[["2023"]])` columns,
+`r ncol(surveys[["2021"]]) - ncol(surveys[["2023"]])` fewer than the other years.
+:::
+
+The survey changed over time, so not every column exists in every year. This
+figure shows which columns are available in each year. Only columns present in
+all five years can be compared across the whole period.
+
+```{r}
+#| label: fig-column-check
+#| fig-cap: "Availability of each column by survey year. Four columns are missing in 2023."
+#| fig-alt: "A grid with the 22 columns of the dataset down the side and the five survey years across the top. Every cell is marked present except four cells in 2023: Fruits, Veggies, HvyAlcoholConsump and AnyHealthcare."
+#| fig-width: 7
+#| fig-height: 6.5
+
+# Mark, for every column and year, whether the column is present
+all_columns <- surveys |>
+  map(names) |>
+  reduce(union)
+
+column_check <- surveys |>
+  map(names) |>
+  enframe(name = "Year", value = "Column") |>
+  unnest(Column) |>
+  mutate(Status = "Present") |>
+  complete(Year, Column, fill = list(Status = "Missing")) |>
+  mutate(
+    Column = factor(Column, levels = rev(all_columns)),
+    Column = fct_reorder(Column, Status == "Missing", .fun = any)
+  )
+
+# Name the columns that are missing in at least one year, for the text below
+incomplete_columns <- column_check |>
+  filter(Status == "Missing") |>
+  pull(Column) |>
+  as.character() |>
+  unique()
+
+# Draw a grid of columns by years with the missing cells in a contrasting
+# color, listing the incomplete columns first
+ggplot(column_check, aes(x = Year, y = Column, fill = Status)) +
+  geom_tile(colour = "white", linewidth = 1) +
+  geom_text(
+    data = filter(column_check, Status == "Missing"),
+    label = "Missing", colour = "white", fontface = "bold", size = 3
+  ) +
+  scale_fill_manual(values = c(Present = "#e3e2de", Missing = "#eb6834")) +
+  scale_x_discrete(position = "top", expand = c(0, 0)) +
+  scale_y_discrete(expand = c(0, 0)) +
+  labs(x = NULL, y = NULL, fill = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid = element_blank(), legend.position = "bottom")
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+Of the `r length(all_columns)` columns,
+`r length(all_columns) - length(incomplete_columns)` are present in every year:
+the diabetes outcome and
+`r length(all_columns) - length(incomplete_columns) - 1` candidate predictors.
+The other `r length(incomplete_columns)`
+(`r knitr::combine_words(incomplete_columns)`) are missing in at least one
+year, so they cannot be compared across the full 2015–2023 period.
+:::
+
+## Keep the columns shared by all years
+
+To compare the survey years fairly, every year must carry the same information.
+This step keeps only the columns that are present in all five years and removes
+the four that are missing in 2023.
+
+```{r}
+#| label: keep-shared-columns
+
+# Keep only the columns that are present in every survey year
+shared_columns <- surveys |>
+  map(names) |>
+  reduce(intersect)
+
+surveys <- surveys |>
+  map(\(survey) select(survey, all_of(shared_columns)))
+
+# Stop if any year does not end up with the same 18 columns
+stopifnot(
+  length(shared_columns) == 18,
+  all(map_lgl(surveys, \(survey) identical(names(survey), shared_columns)))
+)
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+Every survey year now has the same `r length(shared_columns)` columns: the
+diabetes outcome and `r length(shared_columns) - 1` candidate predictors.
+:::
+
+## Correct the 2017 cholesterol check
+
+In the 2017 survey the CDC renumbered the answers to the cholesterol check
+question. The Kaggle file for 2017 was prepared with the earlier numbering, so
+respondents whose last check was two to five years ago were recorded as having
+no recent check. We correct this from the original CDC 2017 file, using the
+CDC's own classification.
+
+The first step reads the original CDC 2017 survey file. It holds 358 variables;
+we read only the ones needed to rebuild the 2017 table, and confirm that the
+file contains the number of respondents the CDC reports.
+
+```{r}
+#| label: read-cdc-2017
+
+# Load the package that reads the CDC's file format
+library(haven)
+
+# Name the CDC variables that the Kaggle author's recipe uses for 2017,
+# plus _CHOLCH1, the CDC's own cholesterol classification
+cdc_variables <- c(
+  "DIABETE3", "_RFHYPE5", "TOLDHI2", "CHOLCHK1", "_CHOLCH1", "_BMI5",
+  "SMOKE100", "CVDSTRK3", "_MICHD", "_TOTINDA", "_FRTLT1A", "_VEGLT1A",
+  "_RFDRHV5", "HLTHPLN1", "MEDCOST", "GENHLTH", "MENTHLTH", "PHYSHLTH",
+  "DIFFWALK", "SEX", "_AGEG5YR", "EDUCA", "INCOME2"
+)
+
+# Read only those variables from the CDC 2017 file
+cdc_2017 <- read_xpt(
+  file.path(raw_dir, "cdc", "LLCP2017XPT.zip"),
+  col_select = all_of(cdc_variables)
+)
+
+# Stop if the file does not have the number of respondents the CDC reports
+# (450,016 records, from the CDC 2017 BRFSS data page)
+stopifnot(nrow(cdc_2017) == 450016)
+```
+
+To be sure which respondent is which, we rebuild the 2017 table from the CDC
+file by following the Kaggle author's recipe: respondents with a missing,
+"don't know" or "refused" answer are removed, yes/no answers are recoded to 1
+and 0, and the CDC variable names are replaced by the Kaggle column names. At
+this stage the cholesterol check is coded the way the author coded it, so that
+the rebuilt table can be compared with the Kaggle file as it stands.
+
+```{r}
+#| label: rebuild-2017
+
+# Rebuild the 2017 table from the CDC file by following the Kaggle author's recipe
+recipe_variables <- setdiff(cdc_variables, "_CHOLCH1")
+
+rebuilt_2017 <- cdc_2017 |>
+  # Remove respondents with a blank answer in any recipe variable
+  drop_na(all_of(recipe_variables)) |>
+  # Remove "don't know" and "refused" answers: codes 7 and 9, or 77 and 99 for
+  # day counts and income; 14 is the code for a missing age group
+  filter(
+    !DIABETE3 %in% c(7, 9),
+    `_RFHYPE5` != 9,
+    !TOLDHI2 %in% c(7, 9),
+    !CHOLCHK1 %in% c(7, 9),
+    !SMOKE100 %in% c(7, 9),
+    !CVDSTRK3 %in% c(7, 9),
+    `_TOTINDA` != 9,
+    `_FRTLT1A` != 9,
+    `_VEGLT1A` != 9,
+    `_RFDRHV5` != 9,
+    !HLTHPLN1 %in% c(7, 9),
+    !MEDCOST %in% c(7, 9),
+    !GENHLTH %in% c(7, 9),
+    !MENTHLTH %in% c(77, 99),
+    !PHYSHLTH %in% c(77, 99),
+    !DIFFWALK %in% c(7, 9),
+    SEX != 9,
+    `_AGEG5YR` != 14,
+    EDUCA != 9,
+    !INCOME2 %in% c(77, 99)
+  ) |>
+  # Build the Kaggle columns, coded 1 for yes and 0 for no; 88 means zero days;
+  # BMI is stored as a whole number with two implied decimals
+  transmute(
+    Diabetes_binary      = if_else(DIABETE3 == 1, 1, 0),
+    HighBP               = if_else(`_RFHYPE5` == 2, 1, 0),
+    HighChol             = if_else(TOLDHI2 == 1, 1, 0),
+    CholCheck            = if_else(CHOLCHK1 <= 3, 1, 0),
+    BMI                  = round(`_BMI5` / 100),
+    Smoker               = if_else(SMOKE100 == 1, 1, 0),
+    Stroke               = if_else(CVDSTRK3 == 1, 1, 0),
+    HeartDiseaseorAttack = if_else(`_MICHD` == 1, 1, 0),
+    PhysActivity         = if_else(`_TOTINDA` == 1, 1, 0),
+    NoDocbcCost          = if_else(MEDCOST == 1, 1, 0),
+    GenHlth              = GENHLTH,
+    MentHlth             = if_else(MENTHLTH == 88, 0, MENTHLTH),
+    PhysHlth             = if_else(PHYSHLTH == 88, 0, PHYSHLTH),
+    DiffWalk             = if_else(DIFFWALK == 1, 1, 0),
+    Sex                  = if_else(SEX == 1, 1, 0),
+    Age                  = `_AGEG5YR`,
+    Education            = EDUCA,
+    Income               = INCOME2,
+    # The CDC's own classification, carried along for the correction step
+    cdc_cholesterol      = `_CHOLCH1`
+  )
+
+# Stop if the rebuilt table and the Kaggle 2017 file have different numbers of rows
+kaggle_2017 <- surveys[["2017"]]
+
+if (nrow(rebuilt_2017) != nrow(kaggle_2017)) {
+  stop(
+    "Rebuilt table has ", nrow(rebuilt_2017), " rows; ",
+    "the Kaggle 2017 file has ", nrow(kaggle_2017), "."
+  )
+}
+```
+
+With the same number of rows in both tables, we compare them row by row. If
+the recipe has been reproduced correctly, no column should differ.
+
+```{r}
+#| label: tbl-recipe-check
+#| tbl-cap: "Number of rows that differ between the 2017 table rebuilt from the CDC file and the Kaggle 2017 file, by column."
+
+# Count, for each column, how many rows differ between the two tables
+recipe_check <- tibble(
+  Column = shared_columns,
+  `Rows that differ` = map_int(
+    shared_columns,
+    \(column) sum(rebuilt_2017[[column]] != kaggle_2017[[column]])
+  )
+)
+
+# Stop if any column differs, because the correction relies on matched rows
+stopifnot(all(recipe_check$`Rows that differ` == 0))
+
+# Show the count for each column as a table
+recipe_check |>
+  flextable() |>
+  autofit()
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+The rebuilt table matches the Kaggle 2017 file in every column and every row.
+This confirms that the Kaggle file can be reproduced from the original CDC data
+with the recipe above, and that the rows of the two tables correspond one to
+one. The CDC's own cholesterol classification can therefore be attached to each
+respondent with certainty.
+:::
+
+With the rows matched, we recode the cholesterol check using the CDC's own
+classification of each respondent, and measure the effect of the correction:
+how many respondents change, and how the share with a check in the past five
+years moves.
+
+```{r}
+#| label: tbl-cholcheck-correction
+#| tbl-cap: "Effect of correcting the 2017 cholesterol check."
+
+# Recode the cholesterol check using the CDC's own classification
+# (_CHOLCH1 equals 1 for respondents checked within the past five years)
+original  <- kaggle_2017$CholCheck
+corrected <- if_else(rebuilt_2017$cdc_cholesterol == 1, 1, 0)
+
+# Report how many respondents change and the share with a recent check, before and after
+correction_check <- tibble(
+  Measure = c(
+    "Share with a check in the past five years, before correction",
+    "Share with a check in the past five years, after correction",
+    "Respondents changed from 0 to 1",
+    "Respondents changed from 1 to 0"
+  ),
+  Value = c(
+    sprintf("%.2f%%", 100 * mean(original)),
+    sprintf("%.2f%%", 100 * mean(corrected)),
+    format(sum(original == 0 & corrected == 1), big.mark = ","),
+    format(sum(original == 1 & corrected == 0), big.mark = ",")
+  )
+)
+
+# Show the effect of the correction as a table
+correction_check |>
+  flextable() |>
+  autofit()
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+The correction changes `r correction_check$Value[3]` respondents from "no check"
+to "check within the past five years", raising the share from
+`r correction_check$Value[1]` to `r correction_check$Value[2]`. The number
+changed in the opposite direction is `r correction_check$Value[4]`. Each of the corrected respondents reported a
+check two to five years before the survey, which the CDC classifies as within
+the past five years.
+:::
+
+The corrected values now replace the original 2017 column, so that every later
+step works with the corrected data.
+
+```{r}
+#| label: apply-cholcheck-correction
+
+# Replace the 2017 cholesterol check column with the corrected one
+surveys[["2017"]]$CholCheck <- corrected
+```
+
+## Check how each column is coded
+
+The survey questions were not coded the same way in every year. Before the
+years can be compared, we look at the lowest and highest value of each column
+in each year. A column whose range changes from one year to another is coded
+differently and has to be aligned.
+
+```{r}
+#| label: tbl-code-ranges
+#| tbl-cap: "Lowest and highest value of each column in each survey year."
+
+# Find the lowest and highest value of every column in every year
+code_ranges <- surveys |>
+  map(\(survey) {
+    tibble(
+      Column = names(survey),
+      Range  = map_chr(survey, \(values) paste(min(values), "to", max(values)))
+    )
+  }) |>
+  bind_rows(.id = "Year")
+
+# Name the columns whose range is not the same in every year, for the text below
+varying_columns <- code_ranges |>
+  summarise(ranges = n_distinct(Range), .by = Column) |>
+  filter(ranges > 1) |>
+  pull(Column)
+
+# Show the ranges side by side so coding differences between years stand out
+code_ranges |>
+  pivot_wider(names_from = Year, values_from = Range) |>
+  flextable() |>
+  autofit()
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+Of the `r length(shared_columns)` columns,
+`r length(shared_columns) - length(varying_columns)` have the same range in all
+five years. The exceptions are `r knitr::combine_words(varying_columns)`. Body
+mass index is a measurement, so small differences in its range are expected.
+Income and Education are coded differently across years. The highest Income
+code is `r max(surveys[["2015"]]$Income)` in 2015–2019,
+`r max(surveys[["2021"]]$Income)` in 2021 and
+`r max(surveys[["2023"]]$Income)` in 2023. Education has
+`r n_distinct(surveys[["2021"]]$Education)` levels in 2015–2021, but in 2023
+only the codes
+`r knitr::combine_words(sort(unique(surveys[["2023"]]$Education)))` appear,
+because the three lowest levels are combined into one group. Both columns are
+aligned in the next step.
+:::
+
+## Align Education and Income across years
+
+Education and Income are regrouped into the categories that can be formed in
+every survey year, so that each code has the same meaning throughout.
+
+Education is grouped into four levels. These are the only levels that can be
+formed in all five years, because the 2023 file combines the three lowest ones.
+
+```{r}
+#| label: tbl-education-levels
+#| tbl-cap: "Education levels used in this project, with the original codes each one replaces."
+
+# Set out how the original Education codes map to the four common levels
+tribble(
+  ~Code, ~`Education level`,                 ~`2015–2021 codes`, ~`2023 code`,
+  1L,    "Less than high school",            "1, 2, 3",          "2",
+  2L,    "High school graduate",             "4",                "4",
+  3L,    "Some college or technical school", "5",                "5",
+  4L,    "College graduate",                 "6",                "6"
+) |>
+  flextable() |>
+  autofit()
+```
+
+Income is grouped into five bands. Their boundaries are the only cut-points
+shared by the three versions of the income question.
+
+```{r}
+#| label: tbl-income-bands
+#| tbl-cap: "Income bands used in this project, with the original codes each one replaces."
+
+# Set out how the original Income codes map to the five common bands
+tribble(
+  ~Code, ~`Household income`,        ~`2015–2019 codes`, ~`2021 codes`, ~`2023 codes`,
+  1L,    "Under $15,000",            "1, 2",             "1, 2",        "1",
+  2L,    "$15,000 to under $25,000", "3, 4",             "3, 4",        "2",
+  3L,    "$25,000 to under $35,000", "5",                "5",           "3",
+  4L,    "$35,000 to under $50,000", "6",                "6",           "4",
+  5L,    "$50,000 or more",          "7, 8",             "7 to 11",     "5, 6, 7"
+) |>
+  flextable() |>
+  autofit()
+```
+
+The code below applies these groupings to every year and confirms that no
+other codes remain.
+
+```{r}
+#| label: align-education-income
+
+# Group Education into the four levels that exist in every year
+group_education <- function(education) {
+  case_when(
+    education <= 3 ~ 1,
+    education == 4 ~ 2,
+    education == 5 ~ 3,
+    education == 6 ~ 4
+  )
+}
+
+# Group Income into the five bands that exist in every year
+group_income_to_2021 <- function(income) {
+  case_when(
+    income <= 2 ~ 1,
+    income <= 4 ~ 2,
+    income == 5 ~ 3,
+    income == 6 ~ 4,
+    income >= 7 ~ 5
+  )
+}
+
+# In 2023 the three highest codes (5, 6 and 7) all mean $50,000 or more
+group_income_2023 <- function(income) pmin(income, 5)
+
+# Apply both groupings to every year; 2023 has its own Income rule
+aligned <- surveys |>
+  imap(\(survey, year) {
+    mutate(
+      survey,
+      Education = group_education(Education),
+      Income = if (year == "2023") {
+        group_income_2023(Income)
+      } else {
+        group_income_to_2021(Income)
+      }
+    )
+  })
+
+# Stop if any year ends up with a code outside the common scales
+stopifnot(
+  all(map_lgl(aligned, \(survey) all(survey$Education %in% 1:4))),
+  all(map_lgl(aligned, \(survey) all(survey$Income %in% 1:5)))
+)
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+After this step, Education runs from 1 to 4 and Income from 1 to 5 in every
+survey year, with the same meaning in each.
+:::
+
+## Label the variables
+
+The five survey years are combined into one table, with a column recording the
+year each respondent belongs to. The coded columns are then given readable
+labels, so that tables and figures show their meaning directly. Body mass
+index and the two day-count columns stay as numbers.
+
+```{r}
+#| label: label-variables
+
+# List the columns that hold yes/no answers
+yes_no_columns <- c(
+  "Diabetes_binary", "HighBP", "HighChol", "CholCheck", "Smoker", "Stroke",
+  "HeartDiseaseorAttack", "PhysActivity", "NoDocbcCost", "DiffWalk"
+)
+
+# Name the 13 age groups in the order of their codes
+age_groups <- c(
+  "18–24", "25–29", "30–34", "35–39", "40–44", "45–49", "50–54",
+  "55–59", "60–64", "65–69", "70–74", "75–79", "80 or older"
+)
+
+prepared <- aligned |>
+  # Stack the five years into one table with a column for the survey year
+  bind_rows(.id = "Year") |>
+  # Give the yes/no and grouped columns readable labels
+  mutate(
+    Year = factor(Year),
+    across(
+      all_of(yes_no_columns),
+      \(code) factor(code, levels = c(0, 1), labels = c("No", "Yes"))
+    ),
+    Sex = factor(Sex, levels = c(0, 1), labels = c("Female", "Male")),
+    GenHlth = factor(
+      GenHlth,
+      levels = 1:5,
+      labels = c("Excellent", "Very good", "Good", "Fair", "Poor")
+    ),
+    Age = factor(Age, levels = 1:13, labels = age_groups),
+    Education = factor(
+      Education,
+      levels = 1:4,
+      labels = c(
+        "Less than high school", "High school graduate",
+        "Some college or technical school", "College graduate"
+      )
+    ),
+    Income = factor(
+      Income,
+      levels = 1:5,
+      labels = c(
+        "Under $15,000", "$15,000 to under $25,000", "$25,000 to under $35,000",
+        "$35,000 to under $50,000", "$50,000 or more"
+      )
+    )
+  )
+
+# Stop if any value was left without a label
+stopifnot(!anyNA(prepared))
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+The prepared table holds `r format(nrow(prepared), big.mark = ",")` respondents
+and `r ncol(prepared)` columns: the survey year, the diabetes outcome and
+`r ncol(prepared) - 2` predictors.
+:::
+
+## Split into training and test data
+
+Each survey year is divided into a training part (80%) and a test part (20%).
+The test part is set aside and used only for the final evaluation of the
+models. The draw is made separately within respondents with and without
+diabetes, so that both parts keep the same diabetes share as the full year. A
+fixed random seed, 42 plus the survey year, makes the split identical every
+time this document is run.
+
+```{r}
+#| label: split-train-test
+
+# Number every respondent so each one can be placed in exactly one part
+numbered <- prepared |>
+  mutate(row_id = row_number())
+
+# For each year, draw 20% of respondents at random within each diabetes group,
+# using the seed 42 plus the survey year
+draw_test_rows <- function(survey_year) {
+  set.seed(42 + as.integer(survey_year))
+
+  numbered |>
+    filter(Year == survey_year) |>
+    slice_sample(prop = 0.2, by = Diabetes_binary)
+}
+
+# Draw the test rows for every year and stack them into one table
+test <- levels(numbered$Year) |>
+  map(draw_test_rows) |>
+  bind_rows()
+
+# Everyone not drawn forms the training set
+train <- numbered |>
+  anti_join(test, by = "row_id")
+
+# Stop if the two parts overlap or do not add up to the full table
+stopifnot(
+  !any(train$row_id %in% test$row_id),
+  nrow(train) + nrow(test) == nrow(prepared)
+)
+```
+
+The table below confirms the split. In every year the test part should hold
+one fifth of the respondents, and the diabetes share should be the same in
+both parts.
+
+```{r}
+#| label: tbl-split-check
+#| tbl-cap: "Size and diabetes share of the training and test parts, by survey year."
+
+# Keep the split summary so the table and the figure use the same numbers
+split_check <- bind_rows(Training = train, Test = test, .id = "Part") |>
+  summarise(
+    rows = n(),
+    `diabetes share` = sprintf("%.2f%%", 100 * mean(Diabetes_binary == "Yes")),
+    .by = c(Year, Part)
+  )
+
+# Show the size and diabetes share of each part, by year
+split_check |>
+  pivot_wider(
+    names_from = Part,
+    values_from = c(rows, `diabetes share`),
+    names_glue = "{Part} {.value}"
+  ) |>
+  flextable() |>
+  autofit()
+```
+
+The figure below shows the same split. Each bar is one survey year, divided
+into its training and test parts.
+
+```{r}
+#| label: fig-split-check
+#| fig-cap: "Diabetes share in the training and test parts of each survey year. The large figure in each part is its diabetes share; the number of respondents is shown beneath it."
+#| fig-alt: "Five horizontal bars, one per survey year from 2015 to 2023. Each bar is divided into a training part of about 80 percent and a test part of about 20 percent. Each part shows its diabetes share in large type, with the number of respondents beneath. The share is the same in both parts of every year, close to 14 percent."
+#| fig-width: 9
+#| fig-height: 4
+
+# Draw one bar per year, divided into training and test parts, with the
+# diabetes share of each part as the main label and its size beneath
+split_check |>
+  mutate(Part = factor(Part, levels = c("Test", "Training"))) |>
+  ggplot(aes(x = rows, y = fct_rev(Year), fill = Part)) +
+  geom_col(colour = "white", linewidth = 1) +
+  geom_text(
+    aes(label = `diabetes share`),
+    position = position_stack(vjust = 0.5),
+    vjust = -0.15, colour = "white", fontface = "bold", size = 5
+  ) +
+  geom_text(
+    aes(label = paste(scales::comma(rows), "respondents")),
+    position = position_stack(vjust = 0.5),
+    vjust = 1.6, colour = "white", size = 2.8
+  ) +
+  scale_fill_manual(
+    values = c(Training = "#2a78d6", Test = "#eb6834"),
+    breaks = c("Training", "Test")
+  ) +
+  scale_x_continuous(
+    labels = scales::label_comma(),
+    expand = expansion(mult = c(0, 0.02))
+  ) +
+  labs(x = "Respondents", y = NULL, fill = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid.major.y = element_blank(),
+    panel.grid.minor = element_blank(),
+    legend.position = "bottom"
+  )
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+The test part holds `r sprintf("%.1f%%", 100 * nrow(test) / nrow(prepared))`
+of all respondents, and in every year the diabetes share is the same in the
+training and test parts (@tbl-split-check). In total,
+`r format(nrow(train), big.mark = ",")` respondents are available for
+exploration and model building, and `r format(nrow(test), big.mark = ",")` are
+held out for the final evaluation. In the training data,
+`r sprintf("%.1f%%", 100 * mean(train$Diabetes_binary == "Yes"))` of
+respondents report diabetes, which means a model that predicted "no diabetes"
+for everyone would be right
+`r sprintf("%.1f%%", 100 * mean(train$Diabetes_binary == "No"))` of the time.
+This is why accuracy alone is not used to judge the models.
+:::
+
+The two parts are saved in separate folders. The exploratory analysis and the
+modeling read only from the training folder.
+
+```{r}
+#| label: save-prepared
+
+# Save the training and test parts to their separate folders
+write_rds(select(train, -row_id), file.path(train_dir, "train.rds"), compress = "gz")
+write_rds(select(test, -row_id), file.path(test_dir, "test.rds"), compress = "gz")
+```
+
+## Data sources
+
+- Van Thieu. Diabetes Health Indicators (BRFSS 2015-2023), Version 1. Kaggle
+  dataset: <https://www.kaggle.com/datasets/vanthieu/diabetes-health-indicators-brfss-2015-2023>.
+  Downloaded November 15, 2026.
+- Centers for Disease Control and Prevention. 2017 BRFSS Survey Data and
+  Documentation (source of the file `LLCP2017XPT.zip`):
+  <https://www.cdc.gov/brfss/annual_data/annual_2017.html>. Downloaded
+  November 15, 2026.
+- Centers for Disease Control and Prevention. 2017 BRFSS Codebook:
+  <https://www.cdc.gov/brfss/annual_data/2017/pdf/codebook17_llcp-v2-508.pdf>.

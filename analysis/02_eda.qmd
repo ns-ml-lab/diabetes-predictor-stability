@@ -1,0 +1,1238 @@
+---
+title: "Exploratory Data Analysis"
+subtitle: "Diabetes Health Indicators, BRFSS 2015–2023"
+author: "NS ML Lab"
+date: today
+format:
+  html:
+    embed-resources: true
+    toc: true
+    number-sections: true
+    code-fold: true
+execute:
+  warning: false
+---
+
+## Setup
+
+This section loads the R packages used in this document and reads the training
+data saved by the data preparation step. Only the training data are used here;
+the test data stay set aside for the final evaluation of the models.
+
+```{r}
+#| label: setup
+#| message: false
+
+# Load the packages for summarizing and plotting the data and for tables
+library(tidyverse)
+library(flextable)
+
+# Name the folder that holds the training data
+train_dir <- "data/processed/train"
+
+# Read the training data
+train <- read_rds(file.path(train_dir, "train.rds"))
+
+# Stop if this is not the table saved by the data preparation step
+# (1,025,603 respondents and 19 columns)
+stopifnot(nrow(train) == 1025603, ncol(train) == 19)
+
+# Set the plot style and the colors used in every figure
+theme_set(theme_minimal(base_size = 12))
+blue   <- "#2a78d6"
+orange <- "#eb6834"
+grey   <- "#e3e2de"
+```
+
+## Variable guide
+
+The training data hold the survey year, the diabetes outcome and 17
+predictors. The table below states what each one measures, how it is stored,
+and which group of characteristics it belongs to. The groups follow the
+research question: demographic, socioeconomic, lifestyle and health-related.
+
+```{r}
+#| label: tbl-variable-guide
+#| tbl-cap: "The variables in the training data: what each one measures, how it is stored, and the group it belongs to."
+
+# Describe each variable: what it measures and the group it belongs to
+variable_guide <- tribble(
+  ~Variable,              ~`What it measures`,                                                        ~Group,
+  "Year",                 "Survey year",                                                              "Design",
+  "Diabetes_binary",      "Ever told by a health professional that they have diabetes",               "Outcome",
+  "Sex",                  "Sex of respondent",                                                        "Demographic",
+  "Age",                  "Age group",                                                                "Demographic",
+  "Education",            "Highest level of schooling",                                               "Socioeconomic",
+  "Income",               "Annual household income",                                                  "Socioeconomic",
+  "NoDocbcCost",          "Needed a doctor in the past 12 months but could not go because of cost",   "Socioeconomic",
+  "Smoker",               "Has smoked at least 100 cigarettes in their life",                         "Lifestyle",
+  "PhysActivity",         "Any physical activity or exercise in the past 30 days, outside of work",   "Lifestyle",
+  "BMI",                  "Body mass index",                                                          "Health-related",
+  "HighBP",               "Ever told they have high blood pressure",                                  "Health-related",
+  "HighChol",             "Ever told they have high cholesterol",                                     "Health-related",
+  "CholCheck",            "Cholesterol checked within the past five years",                           "Health-related",
+  "Stroke",               "Ever told they had a stroke",                                              "Health-related",
+  "HeartDiseaseorAttack", "Ever told they had coronary heart disease or a heart attack",              "Health-related",
+  "GenHlth",              "Self-rated general health",                                                "Health-related",
+  "MentHlth",             "Days in the past 30 when mental health was not good",                      "Health-related",
+  "PhysHlth",             "Days in the past 30 when physical health was not good",                    "Health-related",
+  "DiffWalk",             "Serious difficulty walking or climbing stairs",                            "Health-related"
+)
+
+# Add how each variable is stored in the training data: its levels or its range
+describe_storage <- function(values) {
+  if (!is.factor(values)) {
+    paste(min(values), "to", max(values))
+  } else if (nlevels(values) > 5) {
+    paste0(first(levels(values)), " to ", last(levels(values)),
+           " (", nlevels(values), " groups)")
+  } else {
+    paste(levels(values), collapse = ", ")
+  }
+}
+
+stored_as <- tibble(
+  Variable    = names(train),
+  `Stored as` = map_chr(train, describe_storage)
+)
+
+# Stop if the guide does not cover exactly the columns of the training data
+stopifnot(setequal(variable_guide$Variable, names(train)))
+
+# Place the storage description beside what each variable measures
+variable_guide <- variable_guide |>
+  left_join(stored_as, by = "Variable") |>
+  relocate(`Stored as`, .after = `What it measures`)
+
+# Show the guide as a table
+variable_guide |>
+  flextable() |>
+  set_table_properties(layout = "autofit", width = 1)
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+The `r nrow(variable_guide) - 2` predictors fall into four groups:
+`r sum(variable_guide$Group == "Demographic")` demographic,
+`r sum(variable_guide$Group == "Socioeconomic")` socioeconomic,
+`r sum(variable_guide$Group == "Lifestyle")` lifestyle and
+`r sum(variable_guide$Group == "Health-related")` health-related. The lifestyle
+group is small because the questions on fruit, vegetables and heavy drinking
+are not available in every survey year. Only
+`r sum(map_lgl(train, is.numeric))` predictors are stored as numbers (body mass
+index and the two day counts); the rest are categories.
+
+The outcome is self-reported. "Yes" means the respondent has ever been told by
+a health professional that they have diabetes. "No" includes respondents told
+they have prediabetes, or diabetes only during pregnancy. Diabetes that has
+never been diagnosed is therefore counted as "No".
+:::
+
+## Diabetes over time
+
+Before looking at any predictor, we look at the outcome itself: the share of
+respondents who report diabetes in each survey year. These are shares among
+the survey respondents in the training data. They are not national rates,
+because the dataset does not include the survey weights needed to estimate
+those.
+
+```{r}
+#| label: fig-diabetes-by-year
+#| fig-cap: "Share of respondents who report diabetes in each survey year (training data). The line beneath each share gives the respondents with diabetes out of all respondents in that year."
+#| fig-alt: "Five vertical bars, one per survey year from 2015 to 2023, all close to 14 percent in height. Each bar is labeled with its diabetes share in large type and with the number of respondents with diabetes out of the total beneath it. The share rises slightly from 2015 to 2023."
+#| fig-width: 7
+#| fig-height: 4
+
+# Count the respondents and the share who report diabetes, in each survey year
+diabetes_by_year <- train |>
+  summarise(
+    respondents   = n(),
+    with_diabetes = sum(Diabetes_binary == "Yes"),
+    share         = with_diabetes / respondents,
+    .by = Year
+  )
+
+# Draw one bar per year, with the diabetes share as the main label and the
+# number of respondents behind it beneath
+ggplot(diabetes_by_year, aes(x = Year, y = share)) +
+  geom_col(fill = blue, width = 0.7) +
+  geom_text(
+    aes(label = scales::percent(share, accuracy = 0.01)),
+    nudge_y = 0.017, vjust = 0, fontface = "bold", size = 5
+  ) +
+  geom_text(
+    aes(label = paste(scales::comma(with_diabetes), "of", scales::comma(respondents))),
+    nudge_y = 0.004, vjust = 0, size = 2.8
+  ) +
+  scale_y_continuous(
+    labels = scales::label_percent(),
+    limits = c(0, 0.2),
+    expand = expansion(mult = c(0, 0))
+  ) +
+  labs(x = NULL, y = "Share reporting diabetes") +
+  theme(
+    panel.grid.major.x = element_blank(),
+    panel.grid.minor = element_blank()
+  )
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+The share of respondents who report diabetes stays close to 14% in every
+survey year. It is lowest in
+`r as.character(diabetes_by_year$Year[which.min(diabetes_by_year$share)])`
+(`r scales::percent(min(diabetes_by_year$share), accuracy = 0.01)`) and highest
+in `r as.character(diabetes_by_year$Year[which.max(diabetes_by_year$share)])`
+(`r scales::percent(max(diabetes_by_year$share), accuracy = 0.01)`), a
+difference of `r sprintf("%.2f", 100 * diff(range(diabetes_by_year$share)))`
+percentage points. The rise is not steady: the share dips in 2021 before
+reaching its highest value in 2023.
+
+With about 200,000 respondents in each year, chance alone would move a yearly
+share by roughly
+`r with(diabetes_by_year, sprintf("%.2f", 100 * 1.96 * max(sqrt(share * (1 - share) / respondents))))`
+percentage points in either direction, so the increase is larger than chance
+but small in practical terms. Because the outcome is about equally common in
+every year, later differences between years in how predictors relate to
+diabetes cannot be explained by a change in how common diabetes is.
+:::
+
+## Predictors over time
+
+This section looks at whether the make-up of the respondents changed between
+survey years. A predictor whose distribution shifts sharply from one year to
+the next may reflect a change in how the question was asked or coded, not a
+real change in the population, and would need care before years are compared.
+
+### Two-level predictors
+
+Ten predictors have two levels: nine yes/no answers, and sex. For each one,
+the figure shows the share of respondents in the "Yes" group (for sex, the
+share who are male) in each survey year.
+
+```{r}
+#| label: fig-two-level-by-year
+#| fig-cap: "Share of respondents in the \"Yes\" group of each two-level predictor, by survey year (training data). The color of a cell shows how far the share has moved from its 2015 value."
+#| fig-alt: "A grid with ten two-level predictors down the side and the five survey years across the top. Each cell prints the share of respondents in the Yes group as a percentage. Cells are gray where the share is unchanged since 2015, orange where it has risen and blue where it has fallen."
+#| fig-width: 8
+#| fig-height: 5
+
+# List the two-level predictors with a short, readable label for each
+two_level_labels <- c(
+  Sex                  = "Male",
+  NoDocbcCost          = "Could not afford a doctor",
+  Smoker               = "Has smoked 100 cigarettes",
+  PhysActivity         = "Physically active",
+  HighBP               = "High blood pressure",
+  HighChol             = "High cholesterol",
+  CholCheck            = "Cholesterol checked in past 5 years",
+  Stroke               = "Stroke",
+  HeartDiseaseorAttack = "Heart disease or heart attack",
+  DiffWalk             = "Difficulty walking"
+)
+
+# Find the share of respondents in the "Yes" group (male, for sex) for each
+# predictor in each year
+two_level_by_year <- train |>
+  summarise(
+    across(all_of(names(two_level_labels)), \(answer) mean(as.integer(answer) == 2)),
+    .by = Year
+  ) |>
+  pivot_longer(-Year, names_to = "Predictor", values_to = "share") |>
+  # Measure how far each share has moved from its 2015 value, in percentage points
+  mutate(change = 100 * (share - share[Year == "2015"]), .by = Predictor) |>
+  mutate(Predictor = factor(
+    unname(two_level_labels[Predictor]),
+    levels = rev(unname(two_level_labels))
+  ))
+
+# Look up one share by predictor label and year, for the text below
+share_of <- function(label, year) {
+  two_level_by_year |>
+    filter(Predictor == label, Year == year) |>
+    pull(share) |>
+    scales::percent(accuracy = 0.1)
+}
+
+# Draw a grid of predictors by years: each cell prints the share, and its
+# color shows the change since 2015
+ggplot(two_level_by_year, aes(x = Year, y = Predictor, fill = change)) +
+  geom_tile(colour = "white", linewidth = 1) +
+  geom_text(aes(label = scales::percent(share, accuracy = 0.1)), size = 3.5) +
+  scale_fill_gradient2(
+    low = blue, mid = grey, high = orange, midpoint = 0,
+    name = "Change since 2015 (percentage points)"
+  ) +
+  scale_x_discrete(position = "top", expand = c(0, 0)) +
+  scale_y_discrete(expand = c(0, 0)) +
+  labs(x = NULL, y = NULL) +
+  theme(panel.grid = element_blank(), legend.position = "bottom")
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+No predictor shows a sudden break between survey years. The share with a
+cholesterol check in the past five years differs by only
+`r sprintf("%.1f", 100 * diff(range(filter(two_level_by_year, Predictor == "Cholesterol checked in past 5 years")$share)))`
+percentage points across the five years, so the coding problem corrected in
+the 2017 file does not appear in the other years.
+
+Two predictors change steadily. The share of male respondents rises from
+`r share_of("Male", "2015")` to `r share_of("Male", "2023")`, and the share
+who have smoked at least 100 cigarettes falls from
+`r share_of("Has smoked 100 cigarettes", "2015")` to
+`r share_of("Has smoked 100 cigarettes", "2023")`. The share reporting high
+cholesterol is lower in 2017 and 2019 than in the other years.
+
+The 2021 respondents look somewhat healthier than those of the neighboring
+years: fewer could not afford a doctor
+(`r share_of("Could not afford a doctor", "2021")`, against
+`r share_of("Could not afford a doctor", "2019")` in 2019), more were
+physically active, and fewer reported difficulty walking, heart disease or
+stroke. The CDC's documentation for 2021 records revisions to several of the
+underlying questions, and the survey was carried out during the COVID-19
+pandemic. This dataset cannot separate these explanations, so comparisons
+that involve 2021 are read with caution in the later analysis.
+:::
+
+### Grouped predictors
+
+Four predictors are recorded in ordered groups: age (13 groups), education
+(4 levels), household income (5 bands) and self-rated general health
+(5 levels). For each one, the figure shows the share of respondents in every
+group in each survey year.
+
+```{r}
+#| label: fig-grouped-by-year
+#| fig-cap: "Share of respondents in each group of the four grouped predictors, by survey year (training data). Within a predictor, the shares in a year add up to 100%. The color of a cell shows how far the share has moved from its 2015 value."
+#| fig-alt: "Four grids stacked vertically, for age, education, household income and general health. Each grid has the groups of that predictor down the side and the five survey years across the top. Each cell prints the share of respondents in that group as a percentage. Cells are gray where the share is unchanged since 2015, orange where it has risen and blue where it has fallen."
+#| fig-width: 8
+#| fig-height: 9
+
+# List the grouped predictors with a readable label for each
+grouped_labels <- c(
+  Age       = "Age",
+  Education = "Education",
+  Income    = "Household income",
+  GenHlth   = "General health"
+)
+
+# Find the share of respondents in each group of each predictor, in each year
+grouped_by_year <- names(grouped_labels) |>
+  map(\(predictor) {
+    train |>
+      count(Year, Group = .data[[predictor]]) |>
+      mutate(Predictor = grouped_labels[[predictor]], Group = as.character(Group))
+  }) |>
+  bind_rows() |>
+  mutate(share = n / sum(n), .by = c(Predictor, Year)) |>
+  # Measure how far each share has moved from its 2015 value, in percentage points
+  mutate(change = 100 * (share - share[Year == "2015"]), .by = c(Predictor, Group))
+
+# Keep the predictors and their groups in their natural order
+group_order <- names(grouped_labels) |>
+  map(\(predictor) levels(train[[predictor]])) |>
+  unlist()
+
+grouped_by_year <- grouped_by_year |>
+  mutate(
+    Predictor = factor(Predictor, levels = unname(grouped_labels)),
+    Group     = factor(Group, levels = rev(group_order))
+  )
+
+# Look up one share by group and year, for the text below
+group_share <- function(group, year) {
+  grouped_by_year |>
+    filter(Group == group, Year == year) |>
+    pull(share) |>
+    scales::percent(accuracy = 0.1)
+}
+
+# Draw one grid per predictor, groups by years: each cell prints the share,
+# and its color shows the change since 2015
+ggplot(grouped_by_year, aes(x = Year, y = Group, fill = change)) +
+  geom_tile(colour = "white", linewidth = 1) +
+  geom_text(aes(label = scales::percent(share, accuracy = 0.1)), size = 3.2) +
+  facet_grid(rows = vars(Predictor), scales = "free_y", space = "free_y") +
+  scale_fill_gradient2(
+    low = blue, mid = grey, high = orange, midpoint = 0,
+    name = "Change since 2015 (percentage points)"
+  ) +
+  scale_x_discrete(position = "top", expand = c(0, 0)) +
+  scale_y_discrete(expand = c(0, 0)) +
+  labs(x = NULL, y = NULL) +
+  theme(panel.grid = element_blank(), legend.position = "bottom")
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+The share of respondents with less than a high school education is
+`r group_share("Less than high school", "2023")` in 2023 and
+`r group_share("Less than high school", "2021")` in 2021. This supports
+treating the lowest education code in the 2023 file as the combined lowest
+level, as was done in the data preparation.
+
+Household income shows a break between 2019 and 2021. The share with \$50,000
+or more is `r group_share("$50,000 or more", "2019")` in 2019 and
+`r group_share("$50,000 or more", "2021")` in 2021, while the share with
+\$15,000 to under \$25,000 falls from
+`r group_share("$15,000 to under $25,000", "2019")` to
+`r group_share("$15,000 to under $25,000", "2021")`. Two things contribute:
+the income bands are fixed dollar amounts that are not adjusted for inflation,
+and the CDC replaced the income question in 2021. Income is therefore
+compared with caution between the years before and after 2021.
+
+The make-up of the respondents also changes in other ways. The share of
+college graduates rises from `r group_share("College graduate", "2015")` in
+2015 to `r group_share("College graduate", "2023")` in 2023. The age groups
+from 50 to 64 become smaller, while both the youngest and the oldest groups
+grow. Because the respondents differ from year to year in age, education and
+income, a difference between years in the simple diabetes share of any one
+group may reflect who answered the survey. The models in the later analysis
+therefore consider all predictors together.
+:::
+
+### Numeric predictors
+
+Three predictors are recorded as numbers: body mass index, and the number of
+days in the past 30 on which mental health and physical health were not good.
+The first figure shows the shape of each one across all survey years together.
+
+```{r}
+#| label: fig-numeric-shape
+#| fig-cap: "Distribution of the three numeric predictors across all survey years (training data). Each bar is the share of respondents with that value."
+#| fig-alt: "Three bar charts side by side, for body mass index, days mental health was not good and days physical health was not good. Each shows the share of respondents at every value of the predictor."
+#| fig-width: 9
+#| fig-height: 3.5
+
+# List the numeric predictors with a readable label for each
+numeric_labels <- c(
+  BMI      = "Body mass index",
+  MentHlth = "Days mental health was not good",
+  PhysHlth = "Days physical health was not good"
+)
+
+# Count how many respondents have each value of each numeric predictor
+numeric_counts <- train |>
+  select(all_of(names(numeric_labels))) |>
+  pivot_longer(everything(), names_to = "Predictor", values_to = "value") |>
+  count(Predictor, value) |>
+  mutate(share = n / sum(n), .by = Predictor) |>
+  mutate(Predictor = factor(
+    unname(numeric_labels[Predictor]),
+    levels = unname(numeric_labels)
+  ))
+
+# Look up the share of respondents with one value of one predictor, for the text below
+days_share <- function(label, days) {
+  numeric_counts |>
+    filter(Predictor == label, value == days) |>
+    pull(share) |>
+    scales::percent(accuracy = 0.1)
+}
+
+# Draw the distribution of each predictor, one panel per predictor
+ggplot(numeric_counts, aes(x = value, y = share)) +
+  geom_col(fill = blue, width = 1) +
+  facet_wrap(vars(Predictor), scales = "free") +
+  scale_y_continuous(labels = scales::label_percent()) +
+  labs(x = NULL, y = "Share of respondents") +
+  theme(panel.grid.minor = element_blank())
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+Body mass index has a single peak and a long tail towards high values. The
+middle half of respondents lie between `r quantile(train$BMI, 0.25)` and
+`r quantile(train$BMI, 0.75)`, and only
+`r scales::percent(mean(train$BMI > 60), accuracy = 0.01)` are above 60.
+
+The two day counts have a very different shape. Most respondents report no
+days of poor health:
+`r days_share("Days mental health was not good", 0)` for mental health and
+`r days_share("Days physical health was not good", 0)` for physical health.
+A second, smaller group reports all 30 days
+(`r days_share("Days mental health was not good", 30)` and
+`r days_share("Days physical health was not good", 30)`), and the answers in
+between cluster at round numbers such as 5, 10, 15 and 20. A steady change in
+risk for each additional day would describe these two predictors poorly, so
+grouping them into bands is considered for the models.
+:::
+
+To compare the survey years, each numeric predictor is grouped into a few
+bands with a plain meaning. The second figure shows the share of respondents
+in each band in each year.
+
+```{r}
+#| label: fig-numeric-by-year
+#| fig-cap: "Share of respondents in each band of the three numeric predictors, by survey year (training data). Within a predictor, the shares in a year add up to 100%. The color of a cell shows how far the share has moved from its 2015 value."
+#| fig-alt: "Three grids stacked vertically, for body mass index, days mental health was not good and days physical health was not good. Each grid has the bands of that predictor down the side and the five survey years across the top. Each cell prints the share of respondents in that band as a percentage. Cells are gray where the share is unchanged since 2015, orange where it has risen and blue where it has fallen."
+#| fig-width: 8
+#| fig-height: 5.5
+
+# Group each numeric predictor into a few bands with a plain meaning
+bmi_bands <- c("Under 25", "25 to under 30", "30 to under 40", "40 or higher")
+day_bands <- c("0 days", "1 to 13 days", "14 to 30 days")
+
+numeric_bands <- train |>
+  transmute(
+    Year,
+    BMI      = cut(BMI, breaks = c(-Inf, 24, 29, 39, Inf), labels = bmi_bands),
+    MentHlth = cut(MentHlth, breaks = c(-Inf, 0, 13, Inf), labels = day_bands),
+    PhysHlth = cut(PhysHlth, breaks = c(-Inf, 0, 13, Inf), labels = day_bands)
+  )
+
+# Find the share of respondents in each band in each year, and how far it has
+# moved from its 2015 value
+numeric_by_year <- numeric_bands |>
+  pivot_longer(
+    -Year,
+    names_to = "Predictor", values_to = "Band",
+    values_transform = list(Band = as.character)
+  ) |>
+  count(Year, Predictor, Band) |>
+  mutate(share = n / sum(n), .by = c(Predictor, Year)) |>
+  mutate(change = 100 * (share - share[Year == "2015"]), .by = c(Predictor, Band)) |>
+  mutate(
+    Predictor = factor(unname(numeric_labels[Predictor]), levels = unname(numeric_labels)),
+    Band      = factor(Band, levels = rev(c(bmi_bands, day_bands)))
+  )
+
+# Look up one share by predictor, band and year, for the text below
+band_share <- function(label, band, year) {
+  numeric_by_year |>
+    filter(Predictor == label, Band == band, Year == year) |>
+    pull(share) |>
+    scales::percent(accuracy = 0.1)
+}
+
+# Draw one grid per predictor, bands by years: each cell prints the share,
+# and its color shows the change since 2015
+ggplot(numeric_by_year, aes(x = Year, y = Band, fill = change)) +
+  geom_tile(colour = "white", linewidth = 1) +
+  geom_text(aes(label = scales::percent(share, accuracy = 0.1)), size = 3.2) +
+  facet_wrap(vars(Predictor), ncol = 1, scales = "free_y") +
+  scale_fill_gradient2(
+    low = blue, mid = grey, high = orange, midpoint = 0,
+    name = "Change since 2015 (percentage points)"
+  ) +
+  scale_x_discrete(position = "top", expand = c(0, 0)) +
+  scale_y_discrete(expand = c(0, 0)) +
+  labs(x = NULL, y = NULL) +
+  theme(
+    panel.grid = element_blank(),
+    legend.position = "bottom",
+    strip.text = element_text(hjust = 0, face = "bold")
+  )
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+The share of respondents reporting no days of poor mental health falls in
+every survey year, from
+`r band_share("Days mental health was not good", "0 days", "2015")` in 2015 to
+`r band_share("Days mental health was not good", "0 days", "2023")` in 2023.
+This is the largest steady change among the predictors. Body mass index also
+moves upward: the share under 25 falls from
+`r band_share("Body mass index", "Under 25", "2015")` to
+`r band_share("Body mass index", "Under 25", "2023")`.
+
+Physical health behaves differently. The share reporting no days of poor
+physical health is
+`r band_share("Days physical health was not good", "0 days", "2019")` in 2019,
+`r band_share("Days physical health was not good", "0 days", "2021")` in 2021
+and `r band_share("Days physical health was not good", "0 days", "2023")` in
+2023. This adds to the earlier signs that the 2021 respondents report better
+health than those of the neighboring years.
+:::
+
+
+## Predictors and diabetes
+
+This section looks at how each predictor relates to diabetes, and whether that
+relationship looks the same in every survey year. Each predictor is examined
+on its own here, without taking the other predictors into account. A gap seen
+in this section may therefore partly reflect other characteristics, such as
+age. The models in the later analysis consider the predictors together.
+
+### Two-level predictors
+
+For each two-level predictor, the figure compares the diabetes share among
+respondents with the characteristic and among those without it, in each
+survey year. A wide gap between the two lines means a strong relationship.
+Lines that stay the same distance apart mean the relationship is stable.
+
+```{r}
+#| label: fig-two-level-diabetes
+#| fig-cap: "Share reporting diabetes among respondents with and without each characteristic, by survey year (training data). Each predictor is considered on its own."
+#| fig-alt: "Ten small line charts, one per two-level predictor. Each chart has the five survey years along the bottom and the share reporting diabetes up the side, with one orange line for respondents with the characteristic and one blue line for those without it."
+#| fig-width: 10
+#| fig-height: 5.5
+
+# Find the diabetes share among respondents with and without each
+# characteristic, in each year
+two_level_diabetes <- names(two_level_labels) |>
+  map(\(predictor) {
+    train |>
+      group_by(Year, answer = as.integer(.data[[predictor]])) |>
+      summarise(share = mean(Diabetes_binary == "Yes"), .groups = "drop") |>
+      mutate(Predictor = two_level_labels[[predictor]])
+  }) |>
+  bind_rows() |>
+  mutate(
+    Predictor = factor(Predictor, levels = unname(two_level_labels)),
+    Group     = if_else(answer == 2, "With the characteristic", "Without it")
+  )
+
+# Draw one panel per predictor with two lines across the years: one for
+# respondents with the characteristic and one for those without
+ggplot(two_level_diabetes, aes(x = Year, y = share, colour = Group, group = Group)) +
+  geom_line(linewidth = 0.7) +
+  geom_point(size = 1.8) +
+  facet_wrap(vars(Predictor), ncol = 5, labeller = label_wrap_gen(width = 22)) +
+  scale_colour_manual(
+    values = c("With the characteristic" = orange, "Without it" = blue)
+  ) +
+  scale_y_continuous(
+    labels = scales::label_percent(),
+    limits = c(0, NA),
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  labs(x = NULL, y = "Share reporting diabetes", colour = NULL) +
+  theme(
+    legend.position = "bottom",
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_blank()
+  )
+```
+
+The table below gives the same comparison as one number: how many times as
+common diabetes is among respondents with the characteristic as among those
+without it.
+
+```{r}
+#| label: tbl-two-level-ratio
+#| tbl-cap: "How many times as common diabetes is among respondents with each characteristic as among those without it, by survey year (training data). A value of 1 means no difference."
+
+# Divide the diabetes share of respondents with each characteristic by the
+# share of those without, in each year
+two_level_ratio <- two_level_diabetes |>
+  select(Year, Predictor, Group, share) |>
+  pivot_wider(names_from = Group, values_from = share) |>
+  mutate(ratio = `With the characteristic` / `Without it`)
+
+# Look up one ratio by predictor label and year, for the text below
+ratio_of <- function(label, year) {
+  two_level_ratio |>
+    filter(Predictor == label, Year == year) |>
+    pull(ratio) |>
+    sprintf(fmt = "%.2f")
+}
+
+# Show the ratios side by side, with the lowest and highest year for each
+# predictor
+two_level_ratio |>
+  mutate(Lowest = min(ratio), Highest = max(ratio), .by = Predictor) |>
+  select(Predictor, Year, ratio, Lowest, Highest) |>
+  pivot_wider(names_from = Year, values_from = ratio) |>
+  relocate(Lowest, Highest, .after = last_col()) |>
+  arrange(Predictor) |>
+  flextable() |>
+  colformat_double(digits = 2) |>
+  autofit()
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+High blood pressure is the strongest of the common characteristics: in 2015,
+diabetes is `r ratio_of("High blood pressure", "2015")` times as common among
+respondents with high blood pressure as among those without. Difficulty
+walking, heart disease, high cholesterol and stroke follow, each with diabetes
+between two and three times as common. Sex and smoking are only weakly related
+to diabetes.
+
+Several relationships are steady across the five survey years. For stroke the
+ratio is `r ratio_of("Stroke", "2015")` in 2015 and
+`r ratio_of("Stroke", "2023")` in 2023, and heart disease, difficulty walking,
+smoking and sex change just as little.
+
+Others drift. The relationship with being unable to afford a doctor weakens
+in every survey year, from `r ratio_of("Could not afford a doctor", "2015")`
+in 2015 to `r ratio_of("Could not afford a doctor", "2023")` in 2023, where
+almost no difference remains. The ratio for high blood pressure eases from
+`r ratio_of("High blood pressure", "2015")` to
+`r ratio_of("High blood pressure", "2023")`. Physical activity moves the other
+way: diabetes is `r ratio_of("Physically active", "2015")` times as common
+among active respondents in 2015 and
+`r ratio_of("Physically active", "2023")` times in 2023. That change appears
+in 2021, the year in which the respondents differ in several other ways.
+
+The cholesterol check has the largest ratio and the least steady one.
+`r share_of("Cholesterol checked in past 5 years", "2015")` of respondents had
+a recent check in 2015, so the comparison group is small and the ratio moves
+easily. A recent check may reflect regular contact with health care among
+people who already have diabetes: the survey does not record whether the
+check came before or after the diagnosis.
+
+These comparisons take one predictor at a time. Whether the drifts remain
+once age and the other predictors are taken into account is examined in the
+later analysis.
+:::
+
+### Grouped predictors
+
+For age, education, household income and general health, the figure shows the
+diabetes share in every group, with one line for each survey year. Where the
+lines lie on top of each other, the relationship is the same in every year.
+
+```{r}
+#| label: fig-grouped-diabetes
+#| fig-cap: "Share reporting diabetes in each group of the four grouped predictors, with one line per survey year (training data). The first and last survey years are highlighted. Each predictor is considered on its own."
+#| fig-alt: "Four line charts stacked vertically, for age, education, household income and general health. Each chart has the groups of that predictor in order along the bottom and the share reporting diabetes up the side, with one line per survey year. The 2015 line is blue, the 2023 line is orange and the lines for 2017, 2019 and 2021 are gray."
+#| fig-width: 9
+#| fig-height: 10
+
+# Find the diabetes share in each group of each grouped predictor, in each year
+grouped_diabetes <- names(grouped_labels) |>
+  map(\(predictor) {
+    train |>
+      group_by(Year, Group = as.character(.data[[predictor]])) |>
+      summarise(share = mean(Diabetes_binary == "Yes"), .groups = "drop") |>
+      mutate(Predictor = grouped_labels[[predictor]])
+  }) |>
+  bind_rows() |>
+  mutate(
+    Predictor = factor(Predictor, levels = unname(grouped_labels)),
+    Group     = factor(Group, levels = group_order)
+  )
+
+# Look up the diabetes share of one group in one year, for the text below
+diabetes_in <- function(group, year) {
+  grouped_diabetes |>
+    filter(Group == group, Year == year) |>
+    pull(share) |>
+    scales::percent(accuracy = 0.1)
+}
+
+# Draw one panel per predictor, with the groups in order along the bottom and
+# one line per survey year; the first and last years are highlighted
+year_colours <- c(
+  "2015" = blue, "2017" = "grey70", "2019" = "grey70", "2021" = "grey70",
+  "2023" = orange
+)
+first_and_last <- filter(grouped_diabetes, Year %in% c("2015", "2023"))
+
+ggplot(grouped_diabetes, aes(x = Group, y = share, colour = Year, group = Year)) +
+  geom_line(linewidth = 0.5) +
+  geom_line(data = first_and_last, linewidth = 1) +
+  geom_point(data = first_and_last, size = 1.8) +
+  facet_wrap(vars(Predictor), ncol = 1, scales = "free_x") +
+  scale_colour_manual(values = year_colours) +
+  scale_x_discrete(labels = scales::label_wrap(18)) +
+  scale_y_continuous(
+    labels = scales::label_percent(),
+    limits = c(0, NA),
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  labs(x = NULL, y = "Share reporting diabetes", colour = NULL) +
+  theme(
+    legend.position = "bottom",
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_blank(),
+    strip.text = element_text(hjust = 0, face = "bold")
+  )
+```
+
+The table below summarizes each relationship as one number per year: the gap,
+in percentage points, between the group with the highest diabetes share and
+the group with the lowest.
+
+```{r}
+#| label: tbl-grouped-gap
+#| tbl-cap: "Gap in the diabetes share between the group where it is highest and the group where it is lowest, in percentage points, by survey year (training data)."
+
+# Find, for each predictor and year, the gap between the group with the
+# highest diabetes share and the group with the lowest
+grouped_gap <- grouped_diabetes |>
+  summarise(gap = 100 * (max(share) - min(share)), .by = c(Predictor, Year))
+
+# Look up one gap by predictor and year, for the text below
+gap_of <- function(label, year) {
+  grouped_gap |>
+    filter(Predictor == label, Year == year) |>
+    pull(gap) |>
+    sprintf(fmt = "%.1f")
+}
+
+# Show the gaps side by side, in percentage points
+grouped_gap |>
+  pivot_wider(names_from = Year, values_from = gap) |>
+  arrange(Predictor) |>
+  flextable() |>
+  colformat_double(digits = 1) |>
+  autofit()
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+General health has the widest gap of the four. In 2015 the diabetes share is
+`r diabetes_in("Excellent", "2015")` among respondents who rate their health
+as excellent and `r diabetes_in("Poor", "2015")` among those who rate it as
+poor, a gap of `r gap_of("General health", "2015")` percentage points. The
+lines for the five survey years lie almost on top of each other, and the gap
+is `r gap_of("General health", "2023")` points in 2023.
+
+The diabetes share rises with age, from `r diabetes_in("18–24", "2015")` in
+the youngest group to `r diabetes_in("70–74", "2015")` at ages 70 to 74 in
+2015, and is lower again among respondents aged 80 or older
+(`r diabetes_in("80 or older", "2015")`). The shape is the same in every
+survey year. Because the share rises and then falls, age is better described
+by separate groups than by a steady change per year of age.
+
+Diabetes becomes less common with each step up in education and in household
+income. Both gaps narrow over the period: from
+`r gap_of("Education", "2015")` to `r gap_of("Education", "2023")` percentage
+points for education, and from `r gap_of("Household income", "2015")` to
+`r gap_of("Household income", "2023")` for income. The narrowing comes from
+higher diabetes shares in the middle and upper groups in 2023, not from lower
+shares in the lowest groups. For income, part of it may reflect the change in
+who falls into each band, because the bands are not adjusted for inflation and
+the question was replaced in 2021.
+
+As before, each predictor is considered on its own here.
+:::
+
+### Numeric predictors
+
+For body mass index and the two day counts, the figure shows the diabetes
+share in each band, with one line for each survey year. Body mass index is
+divided into steps of five units here, finer than in the earlier figure, so
+that the shape of its relationship with diabetes can be seen.
+
+```{r}
+#| label: fig-numeric-diabetes
+#| fig-cap: "Share reporting diabetes in each band of the three numeric predictors, with one line per survey year (training data). The first and last survey years are highlighted. Each predictor is considered on its own."
+#| fig-alt: "Three line charts stacked vertically, for body mass index, days mental health was not good and days physical health was not good. Each chart has the bands of that predictor in order along the bottom and the share reporting diabetes up the side, with one line per survey year. The 2015 line is blue, the 2023 line is orange and the lines for 2017, 2019 and 2021 are gray."
+#| fig-width: 9
+#| fig-height: 7.5
+
+# Group body mass index into steps of five units, and the two day counts into
+# the bands used earlier
+bmi_steps <- c(
+  "Under 20", "20 to 24", "25 to 29", "30 to 34", "35 to 39", "40 to 44",
+  "45 or higher"
+)
+
+numeric_steps <- train |>
+  transmute(
+    Year,
+    Diabetes_binary,
+    BMI      = cut(BMI, breaks = c(-Inf, 19, 24, 29, 34, 39, 44, Inf), labels = bmi_steps),
+    MentHlth = cut(MentHlth, breaks = c(-Inf, 0, 13, Inf), labels = day_bands),
+    PhysHlth = cut(PhysHlth, breaks = c(-Inf, 0, 13, Inf), labels = day_bands)
+  )
+
+# Find the diabetes share in each band of each numeric predictor, in each year
+numeric_diabetes <- names(numeric_labels) |>
+  map(\(predictor) {
+    numeric_steps |>
+      group_by(Year, Band = as.character(.data[[predictor]])) |>
+      summarise(share = mean(Diabetes_binary == "Yes"), .groups = "drop") |>
+      mutate(Predictor = numeric_labels[[predictor]])
+  }) |>
+  bind_rows() |>
+  mutate(
+    Predictor = factor(Predictor, levels = unname(numeric_labels)),
+    Band      = factor(Band, levels = c(bmi_steps, day_bands))
+  )
+
+# Look up the diabetes share of one band of one predictor in one year, for the
+# text below
+band_diabetes <- function(label, band, year) {
+  numeric_diabetes |>
+    filter(Predictor == label, Band == band, Year == year) |>
+    pull(share) |>
+    scales::percent(accuracy = 0.1)
+}
+
+# Draw one panel per predictor, with the bands in order along the bottom and
+# one line per survey year; the first and last years are highlighted
+numeric_first_and_last <- filter(numeric_diabetes, Year %in% c("2015", "2023"))
+
+ggplot(numeric_diabetes, aes(x = Band, y = share, colour = Year, group = Year)) +
+  geom_line(linewidth = 0.5) +
+  geom_line(data = numeric_first_and_last, linewidth = 1) +
+  geom_point(data = numeric_first_and_last, size = 1.8) +
+  facet_wrap(vars(Predictor), ncol = 1, scales = "free_x") +
+  scale_colour_manual(values = year_colours) +
+  scale_y_continuous(
+    labels = scales::label_percent(),
+    limits = c(0, NA),
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  labs(x = NULL, y = "Share reporting diabetes", colour = NULL) +
+  theme(
+    legend.position = "bottom",
+    panel.grid.minor = element_blank(),
+    panel.grid.major.x = element_blank(),
+    strip.text = element_text(hjust = 0, face = "bold")
+  )
+```
+
+The table below gives the gap, in percentage points, between the band with
+the highest diabetes share and the band with the lowest, for each survey year.
+
+```{r}
+#| label: tbl-numeric-gap
+#| tbl-cap: "Gap in the diabetes share between the band where it is highest and the band where it is lowest, in percentage points, by survey year (training data)."
+
+# Find, for each predictor and year, the gap between the band with the highest
+# diabetes share and the band with the lowest
+numeric_gap <- numeric_diabetes |>
+  summarise(gap = 100 * (max(share) - min(share)), .by = c(Predictor, Year))
+
+# Look up one gap by predictor and year, for the text below
+numeric_gap_of <- function(label, year) {
+  numeric_gap |>
+    filter(Predictor == label, Year == year) |>
+    pull(gap) |>
+    sprintf(fmt = "%.1f")
+}
+
+# Show the gaps side by side, in percentage points
+numeric_gap |>
+  pivot_wider(names_from = Year, values_from = gap) |>
+  arrange(Predictor) |>
+  flextable() |>
+  colformat_double(digits = 1) |>
+  autofit()
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+The diabetes share rises with every step of body mass index, from
+`r band_diabetes("Body mass index", "Under 20", "2015")` below 20 to
+`r band_diabetes("Body mass index", "45 or higher", "2015")` at 45 or higher
+in 2015, and does not level off at high values. The relationship weakens over
+the period: the gap between the highest and lowest bands falls from
+`r numeric_gap_of("Body mass index", "2015")` percentage points in 2015 to
+`r numeric_gap_of("Body mass index", "2023")` in 2023. The change is at the
+upper end. Among respondents with a body mass index of 40 to 44, the diabetes
+share is `r band_diabetes("Body mass index", "40 to 44", "2015")` in 2015 and
+`r band_diabetes("Body mass index", "40 to 44", "2023")` in 2023.
+
+The relationship with days of poor physical health is steady. The gap is
+`r numeric_gap_of("Days physical health was not good", "2015")` percentage
+points in 2015 and
+`r numeric_gap_of("Days physical health was not good", "2023")` in 2023.
+
+Days of poor mental health are the weakest of the three, and the relationship
+is not a steady rise. In 2015 the diabetes share is
+`r band_diabetes("Days mental health was not good", "0 days", "2015")` among
+respondents with no such days,
+`r band_diabetes("Days mental health was not good", "1 to 13 days", "2015")`
+among those with 1 to 13 days and
+`r band_diabetes("Days mental health was not good", "14 to 30 days", "2015")`
+among those with 14 to 30 days. The gap narrows from
+`r numeric_gap_of("Days mental health was not good", "2015")` to
+`r numeric_gap_of("Days mental health was not good", "2023")` percentage
+points. Because the share does not rise steadily with the number of days, the
+two day counts are better described by bands than by a change per day.
+
+As before, each predictor is considered on its own here.
+:::
+
+## Relationships among the predictors
+
+The predictors are not independent of each other. Respondents in poor general
+health, for example, also tend to report more days of poor physical health.
+When two predictors carry much of the same information, a model can divide
+their shared effect between them differently from one year to the next, which
+would make either one look unstable. This section measures how strongly each
+pair of predictors moves together, using all survey years of the training
+data.
+
+```{r}
+#| label: fig-predictor-relationships
+#| fig-cap: "Rank correlation between each pair of predictors, all survey years together (training data). A value of 0 means no relationship; values towards 1 mean the two predictors rise together, and values towards -1 mean one rises as the other falls."
+#| fig-alt: "A triangular grid with the 17 predictors along the bottom and down the side. Each cell prints the rank correlation between two predictors. Cells are orange where two predictors rise together, blue where one rises as the other falls, and gray where they are unrelated."
+#| fig-width: 10
+#| fig-height: 8
+
+# Turn every predictor into numbers that keep its order: 1 and 2 for the
+# two-level predictors, 1 upwards for the grouped ones
+predictor_labels <- c(two_level_labels, grouped_labels, numeric_labels)
+predictor_labels["GenHlth"] <- "Poorer general health"
+
+predictor_numbers <- train |>
+  select(all_of(names(predictor_labels))) |>
+  mutate(across(where(is.factor), as.integer))
+
+# Measure how strongly each pair of predictors moves together, using rank
+# correlation
+predictor_pairs <- cor(predictor_numbers, method = "spearman") |>
+  as_tibble(rownames = "first") |>
+  pivot_longer(-first, names_to = "second", values_to = "correlation") |>
+  mutate(
+    first  = factor(unname(predictor_labels[first]), levels = unname(predictor_labels)),
+    second = factor(unname(predictor_labels[second]), levels = unname(predictor_labels))
+  ) |>
+  # Keep each pair once
+  filter(as.integer(first) > as.integer(second))
+
+# Look up the correlation of one pair of predictors, for the text below
+correlation_of <- function(one, other) {
+  predictor_pairs |>
+    filter((first == one & second == other) | (first == other & second == one)) |>
+    pull(correlation) |>
+    sprintf(fmt = "%.2f")
+}
+
+# Draw the pairs as a grid: each cell prints the correlation, orange where two
+# predictors rise together and blue where one rises as the other falls
+ggplot(predictor_pairs, aes(x = second, y = fct_rev(first), fill = correlation)) +
+  geom_tile(colour = "white", linewidth = 1) +
+  geom_text(aes(label = sprintf("%.2f", correlation)), size = 2.6) +
+  scale_fill_gradient2(
+    low = blue, mid = grey, high = orange, midpoint = 0, limits = c(-1, 1),
+    name = "Rank correlation"
+  ) +
+  labs(x = NULL, y = NULL) +
+  theme(
+    panel.grid = element_blank(),
+    legend.position = "bottom",
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+```
+
+The table below lists the pairs with the strongest relationships.
+
+```{r}
+#| label: tbl-strongest-pairs
+#| tbl-cap: "The ten pairs of predictors with the strongest rank correlations, all survey years together (training data)."
+
+# List the pairs of predictors with the strongest relationships, strongest first
+predictor_pairs |>
+  slice_max(abs(correlation), n = 10) |>
+  transmute(
+    Predictor           = second,
+    `Related predictor` = first,
+    `Rank correlation`  = correlation
+  ) |>
+  flextable() |>
+  colformat_double(digits = 2) |>
+  autofit()
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+No two predictors carry the same information. The strongest relationship is
+between poorer general health and days of poor physical health
+(`r correlation_of("Poorer general health", "Days physical health was not good")`),
+and the largest correlation of any pair, ignoring its sign, is
+`r sprintf("%.2f", max(abs(predictor_pairs$correlation)))`. All 17 predictors
+can therefore be considered together in the models.
+
+Three groups of predictors are related among themselves. General health, days
+of poor physical health and difficulty walking form one group (correlations of
+`r correlation_of("Poorer general health", "Difficulty walking")` and
+`r correlation_of("Difficulty walking", "Days physical health was not good")`
+for the other two pairs). Education and household income form a second
+(`r correlation_of("Education", "Household income")`). Age, high blood
+pressure and high cholesterol form a third
+(`r correlation_of("Age", "High blood pressure")` between age and high blood
+pressure). Within such a group, a model can divide a shared effect between
+the predictors differently from year to year, so their results are read
+together in the later analysis.
+
+Age is negatively related to days of poor mental health
+(`r correlation_of("Age", "Days mental health was not good")`): older
+respondents report fewer such days, and they also have more diabetes. This
+explains why, when mental health is considered on its own, respondents with
+some days of poor mental health have no more diabetes than those with none.
+:::
+
+## Data quality
+
+### Respondents removed before the data reached us
+
+The dataset contains only respondents who answered every question used. The
+author of the dataset removed everyone with a missing, "don't know" or
+"refused" answer. The table below compares the number of records in the
+original CDC file of each year with the number in the dataset.
+
+```{r}
+#| label: tbl-records-kept
+#| tbl-cap: "Records in the original CDC file of each survey year and records in the dataset used here, before the split into training and test data."
+
+# Set the number of records in each original CDC file beside the number in
+# the dataset (both stated in the sources and in the data preparation)
+records_kept <- tribble(
+  ~Year,  ~`Records in the CDC file`, ~`Records in the dataset`,
+  "2015", 441456,                     253680,
+  "2017", 450016,                     275854,
+  "2019", 418268,                     243317,
+  "2021", 438693,                     236378,
+  "2023", 433323,                     272769
+) |>
+  # Work out the share of CDC records that the dataset keeps
+  mutate(`Share kept` = `Records in the dataset` / `Records in the CDC file`)
+
+# Show the comparison as a table
+records_kept |>
+  mutate(`Share kept` = scales::percent(`Share kept`, accuracy = 0.1)) |>
+  flextable() |>
+  colformat_double(digits = 0, big.mark = ",") |>
+  autofit()
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+The dataset keeps between
+`r scales::percent(min(records_kept$"Share kept"), accuracy = 0.1)` and
+`r scales::percent(max(records_kept$"Share kept"), accuracy = 0.1)` of the CDC
+records, so roughly four in ten respondents were removed in every year. The
+analysis therefore describes respondents who answered all of the questions
+used, and they may differ from those who did not.
+
+The smallest share is kept in
+`r records_kept$Year[which.min(records_kept$"Share kept")]`. This is also the
+year in which the respondents look healthier in several of the figures above,
+and the heavier removal may contribute to that pattern. Its effect cannot be
+measured here, because the removed respondents are not in the dataset. This is
+a limitation of the analysis.
+:::
+
+### Missing and extreme values in the training data
+
+The training data are checked for missing values and for extreme values of
+body mass index, the one predictor measured on an open scale.
+
+```{r}
+#| label: tbl-quality-checks
+#| tbl-cap: "Missing values and extreme values of body mass index in the training data, by survey year."
+
+# Count, for each survey year, the missing values, the respondents with a
+# body mass index above 60, and the highest body mass index
+quality_checks <- train |>
+  summarise(
+    `Missing values`           = sum(is.na(pick(everything()))),
+    `Body mass index above 60` = sum(BMI > 60),
+    `Share above 60`           = scales::percent(mean(BMI > 60), accuracy = 0.01),
+    `Highest body mass index`  = max(BMI),
+    .by = Year
+  )
+
+# Show the checks as a table
+quality_checks |>
+  flextable() |>
+  colformat_double(digits = 0) |>
+  autofit()
+```
+
+::: {.callout-note appearance="simple" title="Interpretation"}
+The training data have `r sum(quality_checks$"Missing values")` missing values,
+as expected for a dataset limited to complete answers.
+
+`r format(sum(quality_checks$"Body mass index above 60"), big.mark = ",")`
+respondents, `r scales::percent(mean(train$BMI > 60), accuracy = 0.01)` of the
+training data, have a body mass index above 60, and the highest value is
+`r max(train$BMI)`. Body mass index is calculated from the height and weight
+that respondents report, so some of these values are likely to be reporting
+errors. The share is somewhat higher in 2015 than in the later years. Because
+so few respondents are affected, the values are kept unchanged.
+:::
+
+## What this means for the models
+
+The exploration above leads to the following starting choices for the models.
+They describe how each predictor enters a model at the outset. Which
+predictors a model keeps is decided later, by cross-validation on the training
+data.
+
+```{r}
+#| label: tbl-modelling-choices
+#| tbl-cap: "Starting choices for the models, with the finding from this exploration that supports each one."
+
+# Set out each starting choice for the models beside the finding that supports it
+modelling_choices <- tribble(
+  ~`Applies to`, ~`Starting choice`, ~`Supporting finding`,
+  "All 17 predictors",
+  "Start with all of them",
+  paste0(
+    "No two predictors carry the same information; the strongest rank correlation is ",
+    sprintf("%.2f", max(abs(predictor_pairs$correlation)))
+  ),
+  "Age, general health, education and household income",
+  "Separate groups",
+  "The diabetes share does not change in even steps across the groups; with age it rises and then falls",
+  "Body mass index",
+  "A number, with all values kept",
+  paste0(
+    "The diabetes share rises with every step and does not level off; only ",
+    scales::percent(mean(train$BMI > 60), accuracy = 0.01),
+    " of respondents are above 60"
+  ),
+  "Days of poor mental and physical health",
+  "Three bands: 0, 1 to 13 and 14 to 30 days, the bands the CDC uses",
+  "Most respondents answer 0 or 30, and for mental health the diabetes share does not rise steadily with the number of days",
+  "The diabetes outcome",
+  "Original proportions, with no rebalancing",
+  paste0(
+    "The diabetes share is close to 14% in every year, with at least ",
+    format(min(diabetes_by_year$with_diabetes), big.mark = ","),
+    " respondents with diabetes in each year of the training data"
+  ),
+  "Cholesterol check",
+  "Kept, and read with caution",
+  "It has the largest ratio, but the survey does not record whether the check came before or after the diagnosis",
+  "The 2021 survey year and household income",
+  "Data unchanged; results that involve them are read with caution",
+  "The 2021 respondents differ from those of the neighboring years in several ways, and the income question was replaced in 2021"
+)
+
+# Show the choices as a table
+modelling_choices |>
+  flextable() |>
+  set_table_properties(layout = "autofit", width = 1)
+```
+
+How the stability of a predictor across survey years is judged, and how the
+models are tuned and compared, are set out in the modeling document.
+
+## Save the results for the slides
+
+This step saves three result tables and the figures of this document, so the
+slides can show them without opening the data again.
+
+```{r}
+#| label: save-slide-results
+
+# Collect the tables the slides need: records kept, diabetes share by year, diabetes share with and without each characteristic
+eda_results <- list(
+  records_kept = records_kept,
+  diabetes_by_year = diabetes_by_year,
+  two_level_diabetes = two_level_diabetes
+)
+
+# Stop if any of these tables is empty
+stopifnot(all(map_int(eda_results, nrow) > 0))
+
+# Save them as one file for the slides
+write_rds(eda_results, "results/slide_eda_results.rds")
+
+# Save each figure the slides use as an image file
+figure_dir <- "results/figures"
+dir.create(figure_dir, showWarnings = FALSE)
+rendered_figures <- list.files(".", pattern = "^fig-.*\\.png$", recursive = TRUE, full.names = TRUE) |>
+  str_subset("02_eda_files")
+saved_figures <- file.copy(rendered_figures, figure_dir, overwrite = TRUE)
+```
+
+This step saved `r length(eda_results)` tables and `r sum(saved_figures)` figures.
+
+## Data sources
+
+- Van Thieu. Diabetes Health Indicators (BRFSS 2015-2023), Version 1. Kaggle
+  dataset: <https://www.kaggle.com/datasets/vanthieu/diabetes-health-indicators-brfss-2015-2023>.
+  Downloaded November 15, 2026.
+- Centers for Disease Control and Prevention. BRFSS Survey Data and
+  Documentation, source of the number of records in each original file:
+  [2015](https://www.cdc.gov/brfss/annual_data/annual_2015.html),
+  [2017](https://www.cdc.gov/brfss/annual_data/annual_2017.html),
+  [2019](https://www.cdc.gov/brfss/annual_data/annual_2019.html),
+  [2021](https://www.cdc.gov/brfss/annual_data/annual_2021.html),
+  [2023](https://www.cdc.gov/brfss/annual_data/annual_2023.html).
+- Centers for Disease Control and Prevention. Calculated Variables in the 2021
+  BRFSS Data File, source for the questions revised in 2021 and for the bands
+  of days of poor health:
+  <https://www.cdc.gov/brfss/annual_data/2021/pdf/2021-calculated-variables-version4-508.pdf>.

@@ -1,0 +1,1260 @@
+---
+title: "Temporal Stability of Factors Associated With Self-Reported Diabetes Among BRFSS Respondents, 2015 to 2023"
+subtitle: "An unweighted complete-case analysis of five U.S. Behavioral Risk Factor Surveillance System surveys`\\\\`{=latex} MS Data Science, University of Arizona"
+author: "NS ML Lab"
+date: "December 9, 2026"
+date-format: "MMMM D, YYYY"
+format:
+  pdf:
+    toc: true
+    toc-depth: 2
+    number-sections: true
+    echo: false
+    fig-pos: "htbp"
+    tbl-pos: "H"
+    geometry: margin=1in
+    fontsize: 11pt
+    colorlinks: true
+    include-in-header:
+      text: |
+        \usepackage{needspace}
+        \usepackage{caption}
+        \captionsetup{font=footnotesize, labelfont=bf, justification=raggedright, singlelinecheck=false}
+        \usepackage{etoolbox}
+        \makeatletter
+        \pretocmd{\@maketitle}{\vspace*{\fill}}{}{}
+        \makeatother
+    include-before-body:
+      text: |
+        \vspace*{\fill}
+        \thispagestyle{empty}
+        \newpage
+execute:
+  warning: false
+---
+
+```{r}
+#| label: setup
+#| message: false
+
+# Load the packages for tables and text
+library(tidyverse)
+library(flextable)
+
+# Load the saved results from the project root or from the report folder
+results_dir <- if (dir.exists("results")) "results" else "../results"
+models <- read_rds(file.path(results_dir, "slide_results.rds"))
+eda <- read_rds(file.path(results_dir, "slide_eda_results.rds"))
+
+# Stop if a result the report needs is absent
+stopifnot(
+  nrow(models$model_comparison) == 36,
+  nrow(models$yearly_performance) == 30,
+  nrow(models$test_performance) == 30,
+  nrow(models$two_level_odds) == 50,
+  nrow(models$bmi_odds) == 25,
+  nrow(models$stability_summary) == 17,
+  nrow(eda$records_kept) == 5,
+  nrow(eda$diabetes_by_year) == 5,
+  nrow(eda$two_level_diabetes) == 100
+)
+
+# Look up one number from a results table, for the text of the report
+model_average <- function(model_name, measure_name) {
+  models$model_comparison |>
+    filter(model == model_name, measure == measure_name) |>
+    pull(mean)
+}
+year_average <- function(year_name, measure_name) {
+  models$yearly_performance |>
+    filter(year == year_name, measure == measure_name) |>
+    pull(mean)
+}
+test_result <- function(year_name, measure_name) {
+  models$test_performance |>
+    filter(year == year_name, measure == measure_name) |>
+    pull(test)
+}
+odds_ratio_of <- function(label_name, year_name) {
+  models$two_level_odds |>
+    filter(label == label_name, year == year_name) |>
+    pull(odds_ratio)
+}
+grouped_odds_of <- function(predictor_name, category_name, year_name) {
+  models$grouped_odds |>
+    filter(predictor == predictor_name, category == category_name, year == year_name) |>
+    pull(odds_ratio)
+}
+bmi_odds_at <- function(year_name, bmi) {
+  models$bmi_odds |>
+    filter(year == year_name, BMI == bmi) |>
+    pull(relative_odds)
+}
+summary_count <- function(summary_name) {
+  sum(models$stability_summary$summary == summary_name)
+}
+raw_share <- function(label_name, year_name, group_name) {
+  eda$two_level_diabetes |>
+    filter(Predictor == label_name, Year == year_name, Group == group_name) |>
+    pull(share)
+}
+raw_ratio <- function(label_name, year_name) {
+  raw_share(label_name, year_name, "With the characteristic") /
+    raw_share(label_name, year_name, "Without it")
+}
+records_in <- function(year_name, column_name) {
+  eda$records_kept[[column_name]][eda$records_kept$Year == year_name]
+}
+
+# Count the respondents in the whole dataset, the training part and the test part
+total_respondents <- sum(eda$records_kept[["Records in the dataset"]])
+training_respondents <- sum(eda$diabetes_by_year$respondents)
+test_respondents <- total_respondents - training_respondents
+
+# Stop if these counts differ from the ones confirmed in the data preparation document
+stopifnot(
+  total_respondents == 1281998,
+  training_respondents == 1025603,
+  test_respondents == 256395
+)
+
+# Record the figures that come from the earlier documents and are not in the saved results
+earlier <- list(
+  cholcheck_corrected = 18312,     # 01_prepare_data: respondents recoded in 2017
+  cholcheck_before = 0.8912,       # 01_prepare_data: share with a recent check before the correction
+  cholcheck_after = 0.9576,        # 01_prepare_data: share with a recent check after the correction
+  bmi_above_60 = 1902,             # 02_eda: training respondents with a body mass index above 60
+  largest_correlation = 0.45       # 02_eda: strongest rank correlation between two predictors
+)
+
+# Keep the odds ratios of the cholesterol check with their intervals, for the text below
+chol_check <- filter(models$two_level_odds, label == "Cholesterol checked in past 5 years")
+stopifnot(nrow(chol_check) == 5)
+
+# Keep the odds ratios that lie below 1 in every year, for the text on limitations
+smoking_odds <- models$two_level_odds$odds_ratio[models$two_level_odds$label == "Has smoked 100 cigarettes"]
+mental_odds <- models$grouped_odds |>
+  filter(predictor == "Days mental health was not good", category != "0 days") |>
+  pull(odds_ratio)
+stopifnot(length(smoking_odds) == 5, length(mental_odds) == 10, max(smoking_odds) < 1, max(mental_odds) < 1)
+
+# Keep the range of the yearly AUC and the main model names, for the text below
+cv_auc <- filter(models$yearly_performance, measure == "auc")
+test_auc <- filter(models$test_performance, measure == "auc")
+chosen <- models$chosen_model
+
+# Write a count with thousands separators, a share as a percentage, and a number to fixed decimals
+as_count <- function(number) format(number, big.mark = ",", scientific = FALSE)
+as_share <- function(share, accuracy = 0.1) scales::percent(share, accuracy = accuracy)
+to_2 <- function(number) sprintf("%.2f", number)
+to_3 <- function(number) sprintf("%.3f", number)
+signed_3 <- function(number) str_replace(sprintf("%+.3f", number), "-", "\u2212")
+
+# Name a group only on its first row, so a table lists each group once
+name_once <- function(group) if_else(group == lag(group, default = ""), "", group)
+
+# Estimate the width in inches that a piece of text needs at the table font size
+text_width <- function(text, per_character = 0.072) nchar(text) * per_character
+longest_word <- function(text) max(nchar(str_split(paste(text, collapse = " "), "\\s+")[[1]]))
+
+# Set the column widths of a table for the page: each column gets at least its
+# longest word, and the columns with long text share the width that is left
+page_widths <- function(data, font_size = 9, text_block = 6.5, cell_padding = 0.16, column_gap = 0.11) {
+  cells <- map(data, as.character)
+  full <- cell_padding +
+    map2_dbl(cells, names(data), \(column, header) max(text_width(column), text_width(header, 0.085)))
+  least <- cell_padding +
+    map2_dbl(cells, names(data), \(column, header) {
+      max(text_width(longest_word(column), 0.085), text_width(longest_word(header), 0.1))
+    })
+  available <- (text_block - column_gap * ncol(data)) * 9 / font_size
+  if (sum(full) <= available) {
+    return(full * font_size / 9)
+  }
+  (least + max(available - sum(least), 0) * (full - least) / sum(full - least)) * font_size / 9
+}
+
+# Give every table in the report the same look and fit it to the page;
+# a table with many columns can be given a smaller font
+report_table <- function(data, font_size = 9) {
+  data |>
+    flextable() |>
+    theme_booktabs() |>
+    bold(part = "header") |>
+    align(align = "left", part = "all") |>
+    fontsize(size = font_size, part = "all") |>
+    width(width = page_widths(data, font_size)) |>
+    set_table_properties(align = "left", opts_pdf = list(tabcolsep = 4, arraystretch = 1.15))
+}
+```
+
+{{< pagebreak >}}
+
+## Summary {.unnumbered}
+
+A diabetes risk score is built once, from the survey data of its day, and
+then used for years. That works only if the characteristics that predicted
+diabetes then still predict it now. This report examines whether those
+associations held across five surveys of the Behavioral Risk Factor
+Surveillance System (BRFSS) taken between 2015 and 2023. Six
+methods were compared by cross-validation on the 2015 data, the simplest
+model that performed as well as the best was chosen and then refitted in
+each survey year, and each predictor's adjusted odds ratio was
+then checked against a limit on how far it could move
+between survey years.
+
+For `r summary_count("Stable")` of the `r nrow(models$stability_summary)`
+predictors the association with diabetes was stable,
+`r summary_count("No association")` showed no association, and
+`r summary_count("Changed in part") + summary_count("Changed")` were classed
+as changed. Of those, only body mass index changed by a large amount and in
+one direction. Compared with a value of 25, the odds of diabetes at 35 fell from
+`r to_2(bmi_odds_at("2015", 35))` in 2015 to
+`r to_2(bmi_odds_at("2023", 35))` in 2023. A logistic regression on
+`r length(models$selected_predictors)` predictors did as well as a random
+forest, and on held-out test data its area under the receiver operating
+characteristic curve (AUC) declined from
+`r to_3(test_result("2015", "auc"))` in 2015 to
+`r to_3(test_result("2023", "auc"))` in 2023. These results describe survey
+respondents who answered every question, and they are associations; a survey
+taken at one point in time cannot show causes.
+
+## Background and question {#sec-background}
+
+### Public health importance of the question
+
+About 40.1 million people in the United States, 12.0% of the population, had
+diabetes in 2023, and the Centers for Disease Control and Prevention (CDC)
+estimates that 27.6% of adults with diabetes had not been diagnosed (CDC,
+2026). Another 115.2 million adults had prediabetes. Diagnosed diabetes cost an estimated \$412.9 billion in 2022,
+\$306.6 billion of it in direct medical costs, and one in four health care
+dollars went to the care of people with diagnosed diabetes (Parker et al.,
+2024).
+
+With more than a quarter of cases undiagnosed, risk scores built from survey
+answers are one way of deciding who should be tested.
+The self-assessment score of Bang et al. (2009) is an example. It was
+developed on national survey data from 1999 to 2004 and, at its recommended
+cut-point, reached a sensitivity of 79% and a specificity of 67% in that
+survey. A score like this stores the relation of age, body mass index, blood
+pressure and other characteristics to diabetes at the time the data were
+collected, and it continues to assume that relation for as long as it is
+used.
+
+### What is already known
+
+Two published studies have used the same CDC survey to classify diabetes
+(@tbl-prior-work).
+
+```{=latex}
+\Needspace{2.2in}
+```
+
+```{r}
+#| label: tbl-prior-work
+#| tbl-cap: "Published studies that classify self-reported diabetes from BRFSS answers, and what this report adds."
+
+# Set out the two published studies and this report side by side
+prior_work <- tribble(
+  ~Study, ~Data, ~`Best result`, ~`Accuracy compared across years`, ~`Each factor compared across years`,
+  "Xie et al. (2019)",
+  "BRFSS 2014; 138,146 respondents",
+  "AUC 0.795 (neural network); 0.793 (logistic regression)",
+  "No",
+  "No",
+  "Kung et al. (2026)",
+  "BRFSS 2023 (179,752) and 2024 (161,092)",
+  "AUC 0.811 in 2023; 0.804 in 2024",
+  "Yes, one year ahead",
+  "No",
+  "This report",
+  paste0("BRFSS 2015 to 2023, five surveys; ", as_count(total_respondents), " respondents"),
+  paste0("AUC ", to_3(min(test_auc$test)), " to ", to_3(max(test_auc$test)), " on test data"),
+  "Refitted in each of five surveys; no model carried forward",
+  "Yes"
+)
+
+# Show the comparison as a table
+report_table(prior_work)
+```
+
+Both studies found that survey answers classify diabetes moderately well, and
+both found logistic regression about as good as more flexible methods. Xie
+et al. (2019) worked with a single survey year and reported male sex, older
+age, higher body mass index and lower income as risk factors. Kung et al.
+(2026) extended the comparison by one year and showed that a model built on 2023
+data lost little accuracy in 2024, with general health, body mass index and age as its
+leading predictors. Neither study follows each individual factor from one
+survey year to the next.
+
+A model can become outdated even while it still ranks people well. Davis et al. (2017) followed models for acute kidney
+injury for nine years after they were built. The models kept ranking patients
+well, but their predicted risks drifted away from the observed ones, and the
+drift went together with changes in how common the outcome was and in how the
+predictors related to it.
+
+### Statistical question
+
+**Among adults who gave complete answers to the BRFSS in 2015, 2017, 2019,
+2021 and 2023, is the adjusted, unweighted association between each of 17 characteristics and
+self-reported diabetes the same in every survey year?**
+
+The question is addressed through the following objectives:
+
+1. Find the simplest model that classifies self-reported diabetes as well as
+   the best model tried.
+2. Measure how well that model separates respondents with and without
+   diabetes in each survey year.
+3. Compare each predictor's adjusted odds ratio across the five survey
+   years, using one limit for "stable" that is the same for every predictor.
+
+## Data {#sec-data}
+
+### How the data were created
+
+**The survey.** The BRFSS is a telephone survey run by the CDC together with
+the health departments of the states and participating territories. Each
+year it interviews adults aged 18 or older who do not live in institutions.
+Numbers are drawn at random from landline and cellular lists (on a landline,
+one adult in the household is then chosen at random), every answer is
+self-reported, and proxy interviews are not conducted. The CDC edits
+the files and adds survey weights (CDC, 2024). Coverage is not identical
+from year to year. In 2023 the public file holds 48 states, the District of
+Columbia and three territories, because Kentucky and Pennsylvania did not
+collect enough data to be included.
+
+**The dataset.** The analysis does not start from the CDC files. It uses the
+public dataset *Diabetes Health Indicators (BRFSS 2015-2023)* (Van Thieu,
+n.d.), whose author took the CDC files of five survey years, kept a set of
+diabetes-related questions, recoded the answers and removed every respondent
+with a missing, "don't know" or "refused" answer to any of them. It holds
+`r as_count(total_respondents)` respondents.
+
+**Preparation for this report.** Before any analysis, four changes were made
+to the downloaded files.
+
+1. The 17 predictors present in all five survey years were kept. Four
+   columns (fruit, vegetables, heavy drinking and health coverage) are
+   absent from the 2023 file and were dropped from every year.
+2. A coding error in the 2017 cholesterol check was corrected against the
+   original CDC file (see @tbl-data-issues).
+3. Education and household income were regrouped so that their categories
+   mean the same in every year.
+4. Within each survey year, 80% of respondents were drawn at random into
+   training data and 20% into test data, keeping the diabetes share equal in
+   both parts. The training data hold `r as_count(training_respondents)`
+   respondents and the test data `r as_count(test_respondents)`.
+
+All exploration, model selection and tuning used the training data only. The
+test data were used once, for the final evaluation, after the model and its
+settings were fixed.
+
+### Response, variable of interest and predictors
+
+**Response.** Self-reported diabetes: "Yes" if the respondent has ever been
+told by a health professional that they have diabetes. "No" includes
+respondents told they have prediabetes or diabetes only during pregnancy,
+and anyone whose diabetes has not been diagnosed.
+
+**Variable of interest.** The survey year. That high blood pressure or a
+high body mass index is associated with diabetes has been shown before
+(@tbl-prior-work). The question here is whether such a relation differs between
+survey years, so each of the 17 predictors is studied through its odds ratio
+in each year.
+
+```{=latex}
+\Needspace{6.1in}
+```
+
+```{r}
+#| label: tbl-variables
+#| tbl-cap: "The response and the 17 predictors: what each one measures, how it enters the models, and the group it belongs to."
+
+# Describe each variable, the group it belongs to and the form in which it enters the models
+variables <- tribble(
+  ~Group, ~Variable, ~`What it measures`, ~`Enters the models as`,
+  "Response",       "Diabetes",              "Ever told by a health professional that they have diabetes", "Yes or no",
+  "Demographic",    "Sex",                   "Sex of respondent", "2 categories",
+  "Demographic",    "Age",                   "Age group, from 18 to 24 up to 80 or older", "13 categories",
+  "Socioeconomic",  "Education",             "Highest level of schooling", "4 categories",
+  "Socioeconomic",  "Household income",      "Annual household income, from under $15,000 to $50,000 or more", "5 categories",
+  "Socioeconomic",  "Could not afford a doctor", "Needed a doctor in the past 12 months but could not go because of cost", "2 categories",
+  "Lifestyle",      "Smoking history",       "Has smoked at least 100 cigarettes in their life", "2 categories",
+  "Lifestyle",      "Physical activity",     "Any physical activity or exercise in the past 30 days, outside of work", "2 categories",
+  "Health-related", "Body mass index",       "Calculated from reported height and weight, in kg/m\u00b2", "A number, with a curved effect",
+  "Health-related", "High blood pressure",   "Ever told they have high blood pressure", "2 categories",
+  "Health-related", "High cholesterol",      "Ever told they have high cholesterol", "2 categories",
+  "Health-related", "Cholesterol check",     "Cholesterol checked within the past five years", "2 categories",
+  "Health-related", "Stroke",                "Ever told they had a stroke", "2 categories",
+  "Health-related", "Heart disease",         "Ever told they had coronary heart disease or a heart attack", "2 categories",
+  "Health-related", "General health",        "Self-rated health, from excellent to poor", "5 categories",
+  "Health-related", "Poor mental health days",   "Days in the past 30 when mental health was not good", "3 bands: 0, 1 to 13, 14 to 30",
+  "Health-related", "Poor physical health days", "Days in the past 30 when physical health was not good", "3 bands: 0, 1 to 13, 14 to 30",
+  "Health-related", "Difficulty walking",    "Serious difficulty walking or climbing stairs", "2 categories"
+)
+
+# Stop if the table does not hold the response and exactly 17 predictors
+stopifnot(sum(variables$Group != "Response") == nrow(models$stability_summary))
+
+# Show the variables as a table, with each group named once
+variables |>
+  mutate(Group = name_once(Group)) |>
+  report_table() |>
+  width(j = "Group", width = 0.90) |>
+  width(j = "What it measures", width = 2.66)
+```
+
+### Confounding variables
+
+A confounder is related both to a characteristic and to diabetes, so it can
+create an association between them or hide one.
+
+**Age, sex, education and household income.** These relate to almost every
+health behavior and condition in the dataset and also to diabetes; older
+respondents, for example, have more high blood pressure and more diabetes.
+They are defined in @tbl-variables and enter every model, so each odds ratio
+in this report compares respondents who are alike in these four respects.
+
+**The other health and lifestyle predictors.** The health-related predictors
+overlap with each other (the strongest rank correlation between any two is
+`r to_2(earlier$largest_correlation)`, between general health and days of
+poor physical health), so each predictor's odds ratio is adjusted for all 16
+others. Being unable to afford a doctor shows how much that adjustment can
+change.
+
+```{r}
+#| label: confounding-example
+
+# Name the predictor used as the example of adjustment, for the text below
+cost_barrier <- "Could not afford a doctor"
+```
+
+On its own, being unable to afford a doctor is associated with more diabetes. The
+share is `r as_share(raw_share(cost_barrier, "2015", "With the characteristic"))`
+against `r as_share(raw_share(cost_barrier, "2015", "Without it"))`. After
+adjustment the odds ratio is `r to_2(odds_ratio_of(cost_barrier, "2015"))`,
+which indicates no association. The unadjusted difference
+is accounted for by other characteristics of these respondents, such as
+income and general health.
+
+**Changes in who answered the survey.** The composition of the
+respondents changes from year to year. Between 2015 and 2023 the share of college
+graduates rose, the share of men rose, and the age groups from 50 to 64
+shrank, so a difference between years in the simple diabetes share of one
+group could reflect who answered. Fitting a separate adjusted model within
+each year removes this for the characteristics that were measured.
+
+**Confounders that could not be considered.** Race and ethnicity and family
+history of diabetes are not in the dataset, and diet, heavy drinking and
+health insurance are not available for all five years. The odds ratios are
+not adjusted for them.
+
+### Data issues and how they were handled
+
+The dataset contains no missing values, because incomplete respondents were
+removed before it was published.
+
+```{=latex}
+\Needspace{2.2in}
+```
+
+```{r}
+#| label: tbl-records-kept
+#| tbl-cap: "Records in the original CDC file of each survey year and records in the dataset used here, before the split into training and test data."
+
+# Show the number of CDC records, the number kept in the dataset and the share kept, by year
+eda$records_kept |>
+  mutate(
+    across(c(`Records in the CDC file`, `Records in the dataset`), as_count),
+    `Share kept` = as_share(`Share kept`)
+  ) |>
+  report_table()
+```
+
+Between `r as_share(min(eda$records_kept[["Share kept"]]))` and
+`r as_share(max(eda$records_kept[["Share kept"]]))` of the CDC records are
+kept (@tbl-records-kept), so about four in ten respondents were removed in every year. This is the most severe data issue in the project, because the removed
+respondents are not in the dataset and their effect can be neither measured
+nor corrected here. The results describe respondents who answered every
+question used.
+
+The coding error listed in @tbl-data-issues arose as follows. In 2017 the CDC renumbered the
+answers to the cholesterol question, and the dataset coded some recent checks
+as no check, which left 2017 with a lower share of recent checks than it
+should have had. The 2017 table was rebuilt from the original CDC file, matched
+to the dataset row for row, and the column was recoded from the CDC's own
+classification.
+
+```{=latex}
+\Needspace{5.0in}
+```
+
+```{r}
+#| label: tbl-data-issues
+#| tbl-cap: "Issues found in the data and how each one was handled."
+
+# Set out each data issue beside its size and the decision taken
+data_issues <- tribble(
+  ~Issue, ~`What was found`, ~`How it was handled`,
+  "Missing answers",
+  paste0(
+    "Incomplete respondents were removed by the dataset's author; ",
+    as_share(min(eda$records_kept[["Share kept"]])), " to ",
+    as_share(max(eda$records_kept[["Share kept"]])), " of CDC records remain. ",
+    "The training data have no missing values."
+  ),
+  "Complete cases analyzed; stated as a limitation",
+  "Coding error, 2017 cholesterol check",
+  paste0(
+    "The CDC renumbered the answers in 2017 and the dataset coded some recent checks as no check. ",
+    "Share with a recent check: ", as_share(earlier$cholcheck_before, 0.01), "."
+  ),
+  paste0(
+    "The 2017 table was rebuilt from the CDC file (",
+    as_count(records_in("2017", "Records in the CDC file")), " records), matched row for row, and recoded: ",
+    as_count(earlier$cholcheck_corrected), " respondents corrected, share now ",
+    as_share(earlier$cholcheck_after, 0.01)
+  ),
+  "Categories that differ between years",
+  "Education has up to 6 codes and income 7 to 11, depending on the year",
+  "Regrouped to 4 education levels and 5 income bands that exist in every year",
+  "Income not comparable over time",
+  "Bands are fixed dollar amounts, not adjusted for inflation; the question was replaced in 2021",
+  "Kept; income results across 2021 read with caution",
+  "Questionnaire changes in 2021",
+  "The 2021 respondents report better health than those of neighboring years on several questions",
+  "Data unchanged; results that involve 2021 read with caution",
+  "Extreme body mass index",
+  paste0(
+    as_count(earlier$bmi_above_60), " training respondents (",
+    as_share(earlier$bmi_above_60 / training_respondents, 0.01), ") are above 60"
+  ),
+  "Kept unchanged, because so few are affected",
+  "Day counts pile up at 0 and 30",
+  "Most respondents report 0 days of poor health, and a second group reports all 30",
+  "Grouped into the three bands the CDC uses",
+  "No survey weights",
+  "The dataset does not include the CDC's weights",
+  "Results describe the respondents, not the U.S. population; stated as a limitation",
+  "Self-reported outcome",
+  "Undiagnosed diabetes is recorded as no diabetes",
+  "Cannot be corrected; stated as a limitation"
+)
+
+# Show the issues as a table
+report_table(data_issues)
+```
+
+## Analysis {#sec-analysis}
+
+### Exploratory analysis
+
+The exploration used the training data only, and the findings that shaped
+the models are reported here.
+
+![Share of respondents who report diabetes in each survey year (training data). The line beneath each share gives the respondents with diabetes out of all respondents in that year.](../results/figures/fig-diabetes-by-year-1.png){#fig-diabetes-by-year fig-alt="Five bars, one per survey year from 2015 to 2023, each close to 14 percent of respondents reporting diabetes." width="62%"}
+
+The share of respondents who report diabetes changes little
+(@fig-diabetes-by-year), from
+`r as_share(min(eda$diabetes_by_year$share), 0.01)` at its lowest to
+`r as_share(max(eda$diabetes_by_year$share), 0.01)` at its highest. This
+rules out one explanation for the later findings, because a
+difference between years in how a predictor relates to diabetes cannot come
+from a change in how common diabetes is. It is also the reason plain
+accuracy was not used, since classifying every respondent as not having
+diabetes would be correct about
+`r as_share(1 - mean(eda$diabetes_by_year$share), 1)` of the time.
+
+![Share reporting diabetes among respondents with and without each characteristic, by survey year (training data). Each predictor is considered on its own.](../results/figures/fig-two-level-diabetes-1.png){#fig-two-level-diabetes fig-alt="Ten small line charts, one per two-category predictor, showing the share reporting diabetes among respondents with and without each characteristic in each survey year. Most pairs of lines stay roughly parallel across the years." width="92%"}
+
+High blood pressure shows the largest difference among the common
+characteristics (@fig-two-level-diabetes). In 2015,
+`r as_share(raw_share("High blood pressure", "2015", "With the characteristic"))`
+of respondents with it report diabetes against
+`r as_share(raw_share("High blood pressure", "2015", "Without it"))` of
+those without, a ratio of `r to_2(raw_ratio("High blood pressure", "2015"))`
+(computed from the shares before rounding).
+For most characteristics the two lines stay the same distance apart from 2015
+to 2023. The cost barrier is the exception, with a ratio that falls from
+`r to_2(raw_ratio("Could not afford a doctor", "2015"))` in 2015 to
+`r to_2(raw_ratio("Could not afford a doctor", "2023"))` in 2023. Because each
+predictor is considered on its own, such a drift may be real or may reflect
+the changing composition of the respondents; these comparisons cannot
+distinguish the two.
+
+```{=latex}
+\Needspace{4.0in}
+```
+
+The three numeric predictors give the first indication of the main result
+(@fig-numeric-diabetes).
+
+![Share reporting diabetes in each band of the three numeric predictors, with one line per survey year (training data). The first and last survey years are highlighted. Each predictor is considered on its own.](../results/figures/fig-numeric-diabetes-1.png){#fig-numeric-diabetes fig-alt="Three line charts. The diabetes share rises with every band of body mass index, and the 2023 line lies below the 2015 line above a body mass index of 35. For days of poor mental health the share dips and then rises. For days of poor physical health the share rises steadily and the years overlap." width="75%"}
+
+The diabetes share rises with every step of body mass index, but at the upper
+end the 2023 line runs below the 2015 line. Days of poor mental health behave
+differently, because the share does not rise steadily with the number of
+days. For these reasons the effect of body mass index is allowed to curve,
+and the two day counts enter as bands. No two
+predictors carry the same information (the strongest rank correlation is
+`r to_2(earlier$largest_correlation)`), so all 17 were offered to the models.
+
+### Methods and why they were chosen
+
+All of the methods are standard statistical learning methods (@tbl-methods).
+
+```{=latex}
+\Needspace{5.0in}
+```
+
+```{r}
+#| label: tbl-methods
+#| tbl-cap: "The analytic methods used and the reason for each."
+
+# Set out each method beside its role in the analysis and the reason it was chosen
+methods_used <- tribble(
+  ~Method, ~`Role in the analysis`, ~`Why it was chosen`,
+  "Linear regression",
+  "Candidate model 1",
+  "The simplest baseline; shows what is gained by modeling a probability",
+  "Logistic regression",
+  "Candidate model 2",
+  "The standard model for a yes/no outcome; gives an odds ratio for each predictor",
+  "Logistic regression with a natural spline for body mass index",
+  "Candidate model 3",
+  "The exploration showed that the relation with body mass index is not a straight line",
+  "Group lasso",
+  "Candidate model 4",
+  "Asks which predictors are needed, and keeps or drops all categories of a predictor together",
+  "Logistic regression on the predictors the group lasso kept",
+  "Candidate model 5",
+  "Tests whether the simpler model the lasso points to performs as well, without a penalty",
+  "Random forest (500 trees)",
+  "Candidate model 6",
+  "Makes no assumption that effects add up, so it shows whether combinations of predictors matter",
+  "Stratified 10-fold cross-validation",
+  "Compares the models on the 2015 training data",
+  "Every respondent is used for judging exactly once; the same folds for every model make the comparison fair",
+  "Tuning inside each training part",
+  "Spline flexibility and lasso penalty by 10 inner folds; forest settings by out-of-bag error",
+  "The fold used for judging plays no part in choosing a setting",
+  "One-standard-error rule",
+  "Chooses the simplest model within one standard error of the best AUC",
+  "Prefers a model that is easier to interpret when the gain from complexity is within chance",
+  "Odds ratios from a separate model in each year",
+  "Compares each predictor's adjusted association across years",
+  "Answers the question directly, with adjustment for the other predictors",
+  "Held-out test data",
+  "Final measure of the chosen model in each year",
+  "A check that the cross-validated results were not flattered by the model search"
+)
+
+# Show the methods as a table
+report_table(methods_used)
+```
+
+**Measures.** The models were judged on the AUC, on
+sensitivity at `r as_share(models$target_specificity, 1)` specificity, and
+on calibration (intercept, slope and Brier score). The cutoff for
+`r as_share(models$target_specificity, 1)` specificity was always set on the
+training part.
+
+The cross-validated comparison of models used the 2015 training data only.
+The exploration covered the training data of all five years and informed two
+choices of model form, the curved effect of body mass index and the banded
+day counts. No test data were involved in either step.
+
+**The stability rule.** A predictor is called *stable* if its odds ratio is
+on the same side of 1 in all five years and the largest yearly value is no
+more than `r models$stability_limit` times the smallest. Otherwise it is
+called *changed*. A predictor whose odds ratio is within 5% of 1 in every
+year is described as having *no association*.
+
+### Results: choosing a model
+
+All six models went through the same 10 folds of the 2015 training data
+(@tbl-model-comparison, @fig-model-comparison).
+
+```{=latex}
+\Needspace{2.6in}
+```
+
+```{r}
+#| label: tbl-model-comparison
+#| tbl-cap: "Cross-validated results of the six models on the 2015 training data: mean (standard error) over 10 folds, with sensitivity in percent. Linear regression does not give probabilities, so it has no calibration results."
+
+# Lay out the mean and standard error of each measure as one row per model
+model_table <- models$model_comparison |>
+  filter(measure %in% c("auc", "sensitivity", "calibration_slope", "brier")) |>
+  mutate(
+    result = case_when(
+      is.na(mean) ~ "",
+      measure == "sensitivity" ~ sprintf("%.2f%% (%.2f)", 100 * mean, 100 * se),
+      TRUE ~ sprintf("%.4f (%.4f)", mean, se)
+    ),
+    measure = recode(
+      measure,
+      auc = "AUC",
+      sensitivity = "Sensitivity",
+      calibration_slope = "Calibration slope",
+      brier = "Brier score"
+    )
+  ) |>
+  mutate(model = str_replace(model, "BMI", "body mass index")) |>
+  select(Model = model, measure, result) |>
+  pivot_wider(names_from = measure, values_from = result) |>
+  select(Model, AUC, Sensitivity, `Calibration slope`, `Brier score`)
+
+# Stop if any of the six models is absent from the table
+stopifnot(nrow(model_table) == 6)
+
+# Show the comparison, with the chosen model in bold
+model_table |>
+  report_table() |>
+  bold(i = ~ Model == as.character(chosen), part = "body")
+```
+
+![Cross-validated AUC of every model in 2015, in the order the models were built. Four models are within one standard error of the best (gray band). The chosen model is the one among them that uses the fewest predictors.](../results/figures/fig-model-comparison-1.png){#fig-model-comparison fig-alt="Dot chart of the cross-validated AUC of six models in 2015. Linear regression is lowest, logistic regression next, and the four more flexible models are level near 0.826 inside a band marking one standard error of the best. Logistic regression on the selected predictors is marked as chosen." width="75%"}
+
+The AUC improved twice, first with the move from linear regression
+(`r to_3(model_average("Linear regression", "auc"))`) to logistic regression
+(`r to_3(model_average("Logistic regression", "auc"))`), and then when the effect
+of body mass index was allowed to curve
+(`r to_3(model_average("Logistic regression, curved BMI", "auc"))`). No later step raised it. The group lasso dropped the same three predictors in every
+training part (smoking history, days of poor physical health and the cost
+barrier), and logistic regression on the remaining
+`r length(models$selected_predictors)` reached
+`r to_3(model_average(chosen, "auc"))`. The random forest, free to find any
+combination of predictors, reached
+`r to_3(model_average("Random forest", "auc"))`, and its probabilities were
+less well calibrated (slope
+`r to_2(model_average("Random forest", "calibration_slope"))` against
+`r to_2(model_average(chosen, "calibration_slope"))` for the logistic model).
+Four models lie within one standard error of the best, and the
+simplest of them was chosen, logistic regression on
+`r length(models$selected_predictors)` predictors.
+
+### Results: the chosen model in each survey year
+
+The chosen model was then fitted again within each survey year and scored
+once on that year's test data (@tbl-yearly-performance,
+@fig-test-performance).
+
+```{=latex}
+\Needspace{2.2in}
+```
+
+```{r}
+#| label: tbl-yearly-performance
+#| tbl-cap: "The chosen model in each survey year: cross-validated on the training data, with the standard error of the AUC, and measured once on the held-out test data."
+
+# Put the cross-validated and the test results of each year side by side
+yearly_table <- models$test_performance |>
+  filter(measure %in% c("auc", "sensitivity", "calibration_slope")) |>
+  left_join(
+    select(models$yearly_performance, year, measure, se),
+    by = c("year", "measure")
+  ) |>
+  mutate(
+    cross_validated = case_when(
+      measure == "auc" ~ sprintf("%.3f (%.4f)", cross_validated, se),
+      measure == "sensitivity" ~ as_share(cross_validated),
+      TRUE ~ to_2(cross_validated)
+    ),
+    test = case_when(
+      measure == "auc" ~ to_3(test),
+      measure == "sensitivity" ~ as_share(test),
+      TRUE ~ to_2(test)
+    )
+  ) |>
+  select(year, measure, cross_validated, test) |>
+  pivot_wider(names_from = measure, values_from = c(cross_validated, test)) |>
+  select(
+    `Survey year` = year,
+    `AUC, cross-validated (SE)` = cross_validated_auc,
+    `AUC, test` = test_auc,
+    `Sensitivity, cross-validated` = cross_validated_sensitivity,
+    `Sensitivity, test` = test_sensitivity,
+    `Calibration slope, test` = test_calibration_slope
+  )
+
+# Stop if any survey year is absent from the table
+stopifnot(nrow(yearly_table) == 5)
+
+# Show the results by year
+report_table(yearly_table)
+```
+
+![AUC of the chosen model in each survey year: cross-validated on the training data, and measured once on the test data. The scale does not start at zero.](../results/figures/fig-test-performance-1.png){#fig-test-performance fig-alt="Line chart of AUC by survey year with two lines. The cross-validated AUC is 0.826 in 2015 and 0.827 in 2017, then falls to 0.820, 0.817 and 0.811. The test AUC is 0.826, 0.829 and 0.827 in the first three surveys, then falls to 0.816 and 0.813." width="70%"}
+
+The model separates respondents less well in the later surveys. On the test
+data the AUC is `r to_3(test_result("2015", "auc"))` in 2015 and
+`r to_3(test_result("2023", "auc"))` in 2023, a change of
+`r signed_3(test_result("2023", "auc") - test_result("2015", "auc"))`;
+in cross-validation the AUC goes from
+`r sprintf("%.4f", year_average("2015", "auc"))` to
+`r sprintf("%.4f", year_average("2023", "auc"))`, a change of
+`r str_replace(sprintf("%+.4f", year_average("2023", "auc") - year_average("2015", "auc")), "-", "\u2212")`.
+Sensitivity on the test data goes from
+`r as_share(test_result("2015", "sensitivity"))` to
+`r as_share(test_result("2023", "sensitivity"))`. Because the model is fitted
+again in each year, an out-of-date model cannot be the cause, and the
+calibration slope stays close to 1.
+
+The two sets of results agree on the size of the fall but not on when it
+starts. In 2019 the test AUC (`r to_3(test_result("2019", "auc"))`) is
+higher than the cross-validated one
+(`r to_3(year_average("2019", "auc"))`), a gap of
+`r to_3(max(abs(test_auc$difference)))`. That exceeds the largest standard
+error in the table (`r sprintf("%.4f", max(cv_auc$se))`), although the test
+AUC comes from a quarter as many respondents and carries a larger error of
+its own; in the other four years the two differ by at most
+`r sprintf("%.4f", max(abs(test_auc$difference[test_auc$year != "2019"])))`
+before rounding. The decline
+by 2021 and 2023 is therefore well supported, whereas its onset in 2019
+remains uncertain.
+
+### Results: stability of each predictor
+
+To identify which associations changed, the model with all 17 predictors and
+a curved effect of body mass index was fitted to each year's training data,
+and the stability rule was applied to every odds ratio. All 17 predictors
+were retained in this model, including the three dropped by the group lasso,
+because the question concerns every predictor. @fig-stability-summary shows
+the result for each predictor; the yearly odds ratios behind it are in the
+appendix.
+
+![Largest change across survey years in the association of each predictor with diabetes. For each predictor, the largest yearly odds ratio is divided by the smallest, taking its most-changed category. The dashed line marks the limit of 1.2. A predictor to the left of the line is still classed as changed when one of its odds ratios lies on the other side of 1 in some year, as for days of poor physical health.](../results/figures/fig-stability-summary-1.png){#fig-stability-summary fig-alt="Dot chart of the 17 predictors showing the largest yearly odds ratio divided by the smallest, with a dashed line at the limit of 1.2. Most predictors are to the left of the line. Body mass index, age and the cholesterol check are to the right." width="75%"}
+
+Of the `r nrow(models$stability_summary)` predictors,
+`r summary_count("Stable")` are stable across the five surveys,
+`r summary_count("No association")` has no association with diabetes in any
+year, and `r summary_count("Changed in part") + summary_count("Changed")`
+are classed as changed in whole or in part (@tbl-stability-summary). High
+blood pressure and high cholesterol change least; the odds ratio for high blood pressure is
+`r to_2(odds_ratio_of("High blood pressure", "2015"))` in 2015 and
+`r to_2(odds_ratio_of("High blood pressure", "2023"))` in 2023.
+
+The evidence for change differs among the four predictors classed as changed. The
+cholesterol check passes the limit, but few respondents have not had a check,
+so its intervals are wide (95% interval
+`r to_2(chol_check$lower[which.min(chol_check$odds_ratio)])` to
+`r to_2(chol_check$upper[which.min(chol_check$odds_ratio)])` in
+`r chol_check$year[which.min(chol_check$odds_ratio)]`, its lowest year, and
+`r to_2(chol_check$lower[which.max(chol_check$odds_ratio)])` to
+`r to_2(chol_check$upper[which.max(chol_check$odds_ratio)])` in
+`r chol_check$year[which.max(chol_check$odds_ratio)]`, its highest) and
+chance cannot be ruled out. Age is classed as
+changed in 2 of its 12 groups, one of which holds few respondents with
+diabetes while the other has an odds ratio close to 1 that crosses it, and
+days of poor physical health is in the same position. Body mass
+index is the only predictor whose change is large, present at every survey
+and in one direction.
+
+```{=latex}
+\Needspace{5.0in}
+```
+
+```{r}
+#| label: tbl-stability-summary
+#| tbl-cap: "Stability of the association of each predictor with diabetes across the five survey years. A predictor with several categories has one value judged per category."
+
+# Name the group of each predictor, in the order used throughout the report
+predictor_groups <- tribble(
+  ~predictor, ~Group,
+  "Male", "Demographic",
+  "Age", "Demographic",
+  "Could not afford a doctor", "Socioeconomic",
+  "Household income", "Socioeconomic",
+  "Education", "Socioeconomic",
+  "Has smoked 100 cigarettes", "Lifestyle",
+  "Physically active", "Lifestyle",
+  "High blood pressure", "Health-related",
+  "High cholesterol", "Health-related",
+  "Days mental health was not good", "Health-related",
+  "Difficulty walking", "Health-related",
+  "Days physical health was not good", "Health-related",
+  "Heart disease or heart attack", "Health-related",
+  "Stroke", "Health-related",
+  "General health", "Health-related",
+  "Cholesterol checked in past 5 years", "Health-related",
+  "Body mass index", "Health-related"
+)
+
+# Stop if the groups do not cover exactly the predictors in the saved summary
+stopifnot(setequal(predictor_groups$predictor, models$stability_summary$predictor))
+
+# Order the summary by group and by size of change
+stability_table <- predictor_groups |>
+  inner_join(models$stability_summary, by = "predictor") |>
+  mutate(Group = fct_inorder(Group)) |>
+  arrange(Group, largest_change) |>
+  transmute(
+    Group = as.character(Group),
+    Predictor = predictor,
+    `Values judged` = values,
+    Stable = stable,
+    `No association` = no_association,
+    Changed = changed,
+    `Largest ÷ smallest` = to_2(largest_change),
+    Summary = as.character(summary)
+  )
+
+# Show the summary, with each group named once and the predictors that are not stable in bold
+stability_table |>
+  mutate(Group = name_once(Group)) |>
+  report_table(font_size = 8) |>
+  width(j = "Group", width = 0.80) |>
+  width(j = "Largest ÷ smallest", width = 0.66) |>
+  bold(i = ~ Summary != "Stable", j = "Summary", part = "body")
+```
+
+The effect of body mass index is a curve, so it is read at five values, each
+compared with a body mass index of 25 (@fig-bmi-by-year, @tbl-bmi-stability).
+
+![Odds of diabetes across body mass index in each survey year, relative to a body mass index of 25. Above 25 the curve is lower at each later survey.](../results/figures/fig-bmi-by-year-1.png){#fig-bmi-by-year fig-alt="Curves of the odds of diabetes across body mass index, relative to a body mass index of 25, one per survey year. The 2015 curve is highest and the 2023 curve lowest above a body mass index of 30." width="65%"}
+
+```{=latex}
+\Needspace{2.2in}
+```
+
+```{r}
+#| label: tbl-bmi-stability
+#| tbl-cap: "Odds of diabetes at five values of body mass index relative to a value of 25, by survey year, with the stability verdict."
+
+# Lay out the relative odds as one row per body mass index value, with one column per year
+bmi_table <- models$bmi_odds |>
+  mutate(relative_odds = to_2(relative_odds)) |>
+  select(BMI, year, relative_odds) |>
+  pivot_wider(names_from = year, values_from = relative_odds) |>
+  inner_join(models$bmi_stability, by = "BMI") |>
+  transmute(
+    `Body mass index` = as.character(BMI),
+    `2015`, `2017`, `2019`, `2021`, `2023`,
+    `Largest ÷ smallest` = to_2(ratio),
+    Verdict = as.character(verdict)
+  )
+
+# Stop if any of the five values is absent from the table
+stopifnot(nrow(bmi_table) == 5)
+
+# Show the relative odds by year, with the changed values in bold
+bmi_table |>
+  report_table() |>
+  bold(i = ~ Verdict == "Changed", j = "Verdict", part = "body")
+```
+
+Compared with a body mass index of 25, the odds of diabetes at 35 are
+`r to_2(bmi_odds_at("2015", 35))` times higher in 2015 and
+`r to_2(bmi_odds_at("2023", 35))` times higher in 2023, and the value is
+lower at every survey in between. The change grows with body mass index: at
+45 the figure falls from `r to_2(bmi_odds_at("2015", 45))` to
+`r to_2(bmi_odds_at("2023", 45))`. Below 30 the association is stable. A
+high body mass index therefore distinguishes respondents with diabetes less
+strongly in 2023 than in 2015. The data do not identify the reason. More respondents with a high
+body mass index and no diabetes, weight loss after diagnosis, and changes in
+who takes part in the survey are all possible, and none of them was tested here.
+
+### What limits the results and how to improve them
+
+The chosen model discriminates moderately well. An AUC of
+`r to_2(min(test_auc$test))` to `r to_2(max(test_auc$test))` means the model
+ranks a respondent with diabetes above one without about four times in five.
+At the chosen cutoff it finds about
+`r as_share(test_result("2015", "sensitivity"), 1)` of cases, but it also
+flags `r as_share(1 - models$target_specificity, 1)` of respondents without
+diabetes. Because only about
+`r as_share(mean(eda$diabetes_by_year$share), 1)` of respondents have
+diabetes, roughly
+`r as_share(test_result("2015", "sensitivity") * eda$diabetes_by_year$share[1] / (test_result("2015", "sensitivity") * eda$diabetes_by_year$share[1] + (1 - test_result("2015", "specificity")) * (1 - eda$diabetes_by_year$share[1])), 1)`
+of the respondents it flags in 2015 report diabetes.
+
+Six models of increasing flexibility ended at the same AUC, so a more complex
+model is unlikely to help. Performance is limited by the information in the
+data, which lack family history, race and ethnicity, diet and laboratory
+values.
+
+The outcome is measured with error, because undiagnosed diabetes is recorded
+as "No". In
+a study that compared self-report with fasting glucose and medication use,
+self-reported diabetes had a specificity above 95% but a sensitivity of only
+59% to 71% (Schneider et al., 2012). Some respondents whom the model
+flags, and who report no diabetes, may have undiagnosed diabetes, which
+limits the performance that can be measured.
+
+Some predictors may follow the diagnosis. The odds ratio of the
+cholesterol check is between
+`r to_2(min(models$two_level_odds$odds_ratio[models$two_level_odds$label == "Cholesterol checked in past 5 years"]))`
+and
+`r to_2(max(models$two_level_odds$odds_ratio[models$two_level_odds$label == "Cholesterol checked in past 5 years"]))`.
+People with diabetes see a doctor regularly and are tested, so this
+predictor is probably a result of the diagnosis. The same may hold for
+general health, and for body mass index if people lose weight after
+diagnosis. The survey is taken at one point in time and cannot settle the
+order.
+
+Two adjusted odds ratios lie below 1 in every survey year and need careful
+reading. For respondents who have smoked at least 100 cigarettes the odds
+ratio is between `r to_2(min(smoking_odds))` and
+`r to_2(max(smoking_odds))`, although on its own a smoking history goes with
+a higher diabetes share
+(`r as_share(raw_share("Has smoked 100 cigarettes", "2015", "With the characteristic"))`
+against `r as_share(raw_share("Has smoked 100 cigarettes", "2015", "Without it"))`
+in 2015). For days of poor mental health the odds ratios of both bands are
+between `r to_2(min(mental_odds))` and `r to_2(max(mental_odds))`. Each of
+these values comes from a model that already compares respondents who are
+alike in general health, days of poor physical health, difficulty walking,
+body mass index and the other predictors, and one possible explanation,
+not tested here, is that those predictors carry most of what a smoking
+history and poor mental health share with diabetes. The smoking question
+also counts former and current smokers together and records neither how
+much nor how recently a respondent smoked. These odds ratios describe what
+remains after adjustment among respondents with complete answers. They are
+not evidence that smoking or poor mental health lowers the odds of diabetes.
+
+The stability analysis is limited in the following ways.
+
+- The limit of `r models$stability_limit` is a judgment, not a statistical
+  test. With about 200,000 respondents a year, even a small difference would
+  be "significant" for most predictors, which is why a limit on size was used.
+- Each verdict depends on the comparison category. General health is stable
+  against its most common category, at a ratio of
+  `r to_2(models$stability_summary$largest_change[models$stability_summary$predictor == "General health"])`,
+  but the contrast between poor and excellent health narrowed by more than
+  the limit (appendix).
+- The model was fitted again in each year. The results show how the
+  associations moved, but not how much accuracy a score fixed in 2015 would
+  have lost by 2023.
+- Respondents with missing answers were removed and no survey weights were
+  used, so the results may not hold for the U.S. population.
+- The questionnaire changed in 2021, and the dataset's author credits
+  different cleaning procedures for the 2015, 2021 and 2023 files. Part of any
+  change over time may come from how the data were collected and prepared.
+
+The analysis could be improved as follows.
+
+1. Rebuild all five years from the original CDC files. This would bring back
+   the removed respondents (handled by multiple imputation), the survey
+   weights and further predictors such as race and ethnicity.
+2. Test change over time formally, with year-by-predictor interaction terms
+   in one model fitted to all years.
+3. Add the surveys of the even years, so that the path of body mass index is
+   followed year by year.
+4. Check the body mass index finding in a survey with measured height,
+   weight and blood glucose, such as the National Health and Nutrition
+   Examination Survey.
+5. Score the 2015 model, unchanged, on the later surveys, which is how a
+   risk score is used in practice.
+
+### Comparison with published results
+
+The dataset is a public compilation of CDC survey files and does not come
+from a published paper, so there is no original analysis to reproduce. The
+two studies in @tbl-prior-work use the same survey, so their results serve
+as the comparison (@tbl-published-comparison).
+
+```{=latex}
+\Needspace{4.2in}
+```
+
+```{r}
+#| label: tbl-published-comparison
+#| tbl-cap: "Results of this report beside two published studies that use the BRFSS."
+
+# Find the range of the odds ratio for male sex across the five years, for the table below
+male_odds <- models$two_level_odds$odds_ratio[models$two_level_odds$label == "Male"]
+
+# Set the published results beside the results of this report
+published_comparison <- tribble(
+  ~Aspect, ~`Xie et al. (2019)`, ~`Kung et al. (2026)`, ~`This report`,
+  "Survey years", "2014", "2023, checked in 2024", "2015, 2017, 2019, 2021, 2023",
+  "Respondents", "Over 30 years old; prediabetes and pregnancy excluded",
+  "Aged 35 or older; prediabetes and pregnancy-only diabetes excluded",
+  "All adults; prediabetes and pregnancy-only diabetes counted as no diabetes",
+  "AUC", "0.793 (logistic regression) to 0.795 (neural network)",
+  "0.811 in 2023; 0.804 in 2024",
+  paste0(
+    to_3(test_result("2015", "auc")), " in 2015; ",
+    to_3(test_result("2023", "auc")), " in 2023 (test data)"
+  ),
+  "Flexible model against logistic regression", "Almost equal (0.795 against 0.793)",
+  "Almost equal (0.811 against 0.808)",
+  paste0(
+    "Equal (", to_3(model_average("Random forest", "auc")), " against ",
+    to_3(model_average(chosen, "auc")), ")"
+  ),
+  "Male sex, adjusted odds ratio", "1.38", "Not compared",
+  paste0(to_2(min(male_odds)), " to ", to_2(max(male_odds))),
+  "Leading predictors", "Age, body mass index, income, sex (reported risk factors)",
+  "General health, body mass index, age, recent checkup (by contribution to the model)",
+  "Age, general health, cholesterol check, body mass index, high blood pressure, high cholesterol (by size of odds ratio)",
+  "Change over time", "Not assessed", "AUC 0.007 lower one year later",
+  paste0(
+    "AUC ", to_3(abs(test_result("2023", "auc") - test_result("2015", "auc"))),
+    " lower after eight years; ", summary_count("Stable"), " of ",
+    nrow(models$stability_summary), " predictors stable"
+  )
+)
+
+# Show the comparison as a table
+report_table(published_comparison)
+```
+
+The results agree with the published ones. The AUC is in the same range, and
+the 2023 value here (`r to_3(test_result("2023", "auc"))`) is almost the same as
+the 0.811 that Kung et al. (2026) report for that survey year, although they
+studied adults aged 35 or older and defined the outcome more narrowly. All
+three analyses find that logistic regression matches more flexible models and
+that age, body mass index and general health or income lead the predictors.
+Xie et al. (2019) also found that a recent checkup is associated with more diabetes,
+which matches the cholesterol check here and supports reading it as contact
+with health care. The AUC here in 2015 and
+2017 is higher than that of Xie et al. (2019) for 2014, which may reflect the different
+predictors and the inclusion of younger adults, among whom diabetes is rare
+and readily ruled out.
+
+## Conclusion {#sec-conclusion}
+
+Among BRFSS respondents with complete answers, the factors associated with
+self-reported diabetes were largely the same in 2023 as in 2015; these are
+associations and do not establish causes. Of the
+`r nrow(models$stability_summary)` predictors,
+`r summary_count("Stable")` met the limit for stability,
+among them high blood pressure, high cholesterol and sex.
+The exception is body mass index, whose
+association with diabetes weakened at every survey: compared with a body
+mass index of 25, the odds of diabetes at 35 went from
+`r to_2(bmi_odds_at("2015", 35))` to `r to_2(bmi_odds_at("2023", 35))`.
+
+A simple model was sufficient, since logistic regression on
+`r length(models$selected_predictors)` predictors, with a curved effect of
+body mass index, matched a random forest
+(AUC `r to_3(model_average(chosen, "auc"))` against
+`r to_3(model_average("Random forest", "auc"))` in 2015). On held-out test
+data its AUC went from `r to_3(test_result("2015", "auc"))` in 2015 to
+`r to_3(test_result("2023", "auc"))` in 2023, a decline that coincides
+with the weaker association with body mass index, although a causal link
+between the two was not tested.
+
+For public health practice, the results suggest that most of the
+associations a risk tool relies on have held, although no existing tool was
+tested here. Periodic
+re-evaluation is still warranted, particularly where a tool gives substantial
+weight to body mass index.
+
+## Software and reproducibility {.unnumbered}
+
+All analyses were carried out in R, and the report was produced with Quarto,
+so that the numbers in the text and tables are computed from the saved
+results, apart from five carried over from the data preparation and
+exploration documents. The packages used were `tidyverse`, `flextable`, `grpreg` (group
+lasso), `ranger` (random forest), `splines` (natural splines) and `haven`
+(to read the CDC file). The training and test split uses the seed 42 plus the
+survey year, and the cross-validation folds use the seed 42. The test results
+were computed once and saved, so the test data were not scored again. The
+analysis code is in this repository.
+
+## References {.unnumbered}
+
+```{=latex}
+\begingroup
+\setlength{\parindent}{-0.3in}
+\setlength{\leftskip}{0.3in}
+\setlength{\parskip}{5pt}
+\makeatletter\@afterindenttrue\makeatother
+```
+
+Bang H, Edwards AM, Bomback AS, et al. Development and validation of a
+patient self-assessment score for diabetes risk. Ann Intern Med.
+2009;151(11):775-783.
+<https://doi.org/10.7326/0003-4819-151-11-200912010-00005>.
+
+Centers for Disease Control and Prevention. BRFSS Overview 2023. 2024.
+<https://www.cdc.gov/brfss/annual_data/2023/pdf/Overview_2023-508.pdf>.
+
+Centers for Disease Control and Prevention. National Diabetes Statistics
+Report. 2026. <https://www.cdc.gov/diabetes/php/data-research/index.html>.
+Accessed December 7, 2026.
+
+Davis SE, Lasko TA, Chen G, Siew ED, Matheny ME. Calibration drift in
+regression and machine learning models for acute kidney injury. J Am Med
+Inform Assoc. 2017;24(6):1052-1061. <https://doi.org/10.1093/jamia/ocx030>.
+
+Kung WM, Yeh HC, Huang APH, Islam MM, Wu CC, Wang YC. Machine learning with
+social determinants of health for cross-sectional diabetes classification:
+development and temporal validation. Int J Med Sci. 2026;23(11):3323-3335.
+<https://doi.org/10.7150/ijms.137605>.
+
+Parker ED, Lin J, Mahoney T, et al. Economic costs of diabetes in the U.S.
+in 2022. Diabetes Care. 2024;47(1):26-43.
+<https://doi.org/10.2337/dci23-0085>.
+
+Schneider ALC, Pankow JS, Heiss G, Selvin E. Validity and reliability of
+self-reported diabetes in the Atherosclerosis Risk in Communities Study.
+Am J Epidemiol. 2012;176(8):738-743. <https://doi.org/10.1093/aje/kws156>.
+
+Van Thieu. Diabetes Health Indicators (BRFSS 2015-2023), Version 1. Kaggle.
+n.d.
+<https://www.kaggle.com/datasets/vanthieu/diabetes-health-indicators-brfss-2015-2023>.
+Downloaded November 15, 2026.
+
+Xie Z, Nikolayeva O, Luo J, Li D. Building risk prediction models for type
+2 diabetes using machine learning techniques. Prev Chronic Dis.
+2019;16:190109. <https://doi.org/10.5888/pcd16.190109>.
+
+```{=latex}
+\par\endgroup
+```
+
+{{< pagebreak >}}
+
+## Appendix: odds ratios by survey year {.unnumbered}
+
+```{=latex}
+\Needspace{4.8in}
+```
+
+```{r}
+#| label: tbl-two-level-odds
+#| tbl-cap: "Adjusted odds ratios for diabetes of the two-category predictors by survey year, each with its 95% confidence interval beneath, and the stability verdict."
+
+# Lay out the odds ratios with their 95% intervals as one row per predictor, with one column per year
+two_level_table <- models$two_level_odds |>
+  mutate(odds_ratio = paste0(to_2(odds_ratio), "\n(", to_2(lower), "\u2013", to_2(upper), ")")) |>
+  select(label, year, odds_ratio) |>
+  pivot_wider(names_from = year, values_from = odds_ratio) |>
+  inner_join(models$two_level_stability, by = "label") |>
+  arrange(ratio) |>
+  transmute(
+    Predictor = label,
+    `2015`, `2017`, `2019`, `2021`, `2023`,
+    `Largest ÷ smallest` = to_2(ratio),
+    Verdict = as.character(verdict)
+  )
+
+# Stop if any of the 10 two-category predictors is absent from the table
+stopifnot(nrow(two_level_table) == 10)
+
+# Show the odds ratios by year, with the verdicts other than stable in bold
+two_level_table |>
+  report_table(font_size = 8) |>
+  width(j = "Predictor", width = 1.30) |>
+  width(j = c("2015", "2017", "2019", "2021", "2023"), width = 0.70) |>
+  width(j = "Largest ÷ smallest", width = 0.56) |>
+  width(j = "Verdict", width = 0.68) |>
+  set_table_properties(align = "left", opts_pdf = list(tabcolsep = 2, arraystretch = 1.15)) |>
+  bold(i = ~ Verdict != "Stable", j = "Verdict", part = "body")
+```
+
+{{< pagebreak >}}
+
+![Odds ratio for diabetes of every category of the six grouped predictors, in each survey year. Each category is compared with the predictor's most common category in 2015, shown as an open circle at 1.](../results/figures/fig-grouped-odds-1.png){#fig-grouped-odds fig-alt="Six line charts, one per grouped predictor, with one line per survey year. The odds ratio rises steeply with age and with poorer general health, and stays close to 1 for education, household income and the two day counts. The lines for the five years lie almost on top of each other." width="92%"}
+
+For general health, the odds of diabetes in poor health are
+`r sprintf("%.1f", grouped_odds_of("General health", "Poor", "2015") / grouped_odds_of("General health", "Excellent", "2015"))`
+times those in excellent health in 2015, and
+`r sprintf("%.1f", grouped_odds_of("General health", "Poor", "2023") / grouped_odds_of("General health", "Excellent", "2023"))`
+times in 2023. Each category stays within the limit, but the contrast
+between the best and the worst category narrowed. Together with the weaker
+association with body mass index, this is consistent with the lower AUC in
+the later surveys.
